@@ -13,6 +13,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <limits.h>
 
 #define EXEC_MAX_JOBS 128
 
@@ -31,6 +33,78 @@ static void child_exec(const struct job_spec *s);
 static out_cb output_callback = NULL;
 static done_cb done_callback = NULL;
 
+#define EXEC_PATH_CAP 4096
+
+static int get_job_dir(int id, char *buf, size_t cap)
+{
+    int n = snprintf(buf, cap, "/tmp/osn_job_%d", id);
+
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+
+    return 0;
+}
+static int create_job_dirs(int id)
+{
+    char job_dir[EXEC_PATH_CAP];
+    char checkpoint_dir[EXEC_PATH_CAP];
+
+    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0) {
+        return -1;
+    }
+
+    int n = snprintf(checkpoint_dir, sizeof(checkpoint_dir),
+                     "%s/checkpoint", job_dir);
+
+    if (n < 0 || (size_t)n >= sizeof(checkpoint_dir)) {
+        return -1;
+    }
+
+    /* Create the main job directory. */
+    if (mkdir(job_dir, 0700) < 0) {
+        if (errno != EEXIST) {
+            perror("mkdir job directory");
+            return -1;
+        }
+
+        /* If it already exists, make sure it is a directory. */
+        struct stat st;
+
+        if (stat(job_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "Invalid job directory: %s\n", job_dir);
+            return -1;
+        }
+    }
+
+    /* Ensure owner-only permissions. */
+    if (chmod(job_dir, 0700) < 0) {
+        perror("chmod job directory");
+        return -1;
+    }
+
+    /* Create checkpoint directory. */
+    if (mkdir(checkpoint_dir, 0700) < 0 && errno != EEXIST) {
+        perror("mkdir checkpoint directory");
+        return -1;
+    }
+
+    struct stat st;
+
+    if (stat(checkpoint_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "Invalid checkpoint directory\n");
+        return -1;
+    }
+
+    if (chmod(checkpoint_dir, 0700) < 0) {
+        perror("chmod checkpoint directory");
+        return -1;
+    }
+
+    log_line("EXEC", "Created job directory: %s", job_dir);
+
+    return 0;
+}
 
 // Find a running job using its job ID.
 static struct running_job *find_job(int id)
@@ -76,43 +150,48 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
+    /* Check whether this job ID is already running. */
     if (find_job(s->id) != NULL) {
         log_line("EXEC", "Job %d is already running", s->id);
         return -1;
     }
 
-    struct running_job *slot = allocate_job();
+    /* Create /tmp/osn_job_<id> and its checkpoint directory. */
+    if (create_job_dirs(s->id) < 0) {
+        log_line("EXEC", "Could not create directories for job %d", s->id);
+        return -1;
+    }
 
-    if (slot == NULL) {
+    /* Reserve a slot in our running-jobs table. */
+    struct running_job *job = allocate_job();
+
+    if (job == NULL) {
         log_line("EXEC", "No free job slots available");
         return -1;
     }
 
-    log_line("EXEC", "Starting job %d: %s",
-             s->id, s->argv[0]);
-
     pid_t pid = fork();
 
     if (pid < 0) {
-        log_line("EXEC", "fork failed for job %d: %s",
-                 s->id, strerror(errno));
+        perror("fork");
+        memset(job, 0, sizeof(*job));
         return -1;
     }
 
     if (pid == 0) {
-        // Child process.
+        /* Child process: execute the actual job. */
         child_exec(s);
+        _exit(127);  /* Safety fallback if child_exec returns. */
     }
 
-    // Parent process stores the child's information.
-    memset(slot, 0, sizeof(*slot));
+    /* Parent process: remember the child process. */
+    job->active = 1;
+    job->id = s->id;
+    job->pid = pid;
+    job->kill_requested = 0;
+    job->kill_reason = KILL_CANCEL;
 
-    slot->active = 1;
-    slot->id = s->id;
-    slot->pid = pid;
-
-    log_line("EXEC", "Job %d started with PID %ld",
-             s->id, (long)pid);
+    log_line("EXEC", "Started job %d with PID %d", s->id, pid);
 
     return 0;
 }
@@ -146,7 +225,18 @@ static void child_exec(const struct job_spec *s)
                 s->id);
         _exit(126);
     }
+    
+    char job_dir[EXEC_PATH_CAP];
 
+    if (get_job_dir(s->id, job_dir, sizeof(job_dir)) < 0) {
+        perror("get job directory");
+        _exit(126);
+    }
+
+    if (chdir(job_dir) < 0) {
+        perror("chdir job directory");
+        _exit(126);
+    }
     execvp(s->argv[0], s->argv);
 
     // execvp only returns when execution fails.
@@ -314,6 +404,11 @@ int exec_telemetry(struct job_telem *out, int max)
 const char *exec_checkpoint_dir(int id, char *buf, size_t cap)
 {
     if (buf == NULL || cap == 0) {
+        return NULL;
+    }
+    char job_dir[EXEC_PATH_CAP];
+
+    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0) {
         return NULL;
     }
 
