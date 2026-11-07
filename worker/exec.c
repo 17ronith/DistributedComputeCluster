@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <limits.h>
 
@@ -158,7 +159,7 @@ void exec_init(out_cb on_output, done_cb on_done)
 
 /*
  * Write all bytes to a file descriptor.
- * write() may write fewer bytes than requested, so keep going.
+ * write() may write fewer bytes than requested.
  */
 static int write_all(int fd, const char *buf, size_t n)
 {
@@ -211,7 +212,6 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
-    /* Construct the output.log path. */
     char job_dir[EXEC_PATH_CAP];
     char output_path[EXEC_PATH_CAP];
 
@@ -226,7 +226,7 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
-    /* Open output.log. Start with an empty file for this job. */
+    /* Open output.log and truncate any previous contents. */
     int log_fd = open(output_path,
                       O_WRONLY | O_CREAT | O_TRUNC,
                       0600);
@@ -236,7 +236,7 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
-    /* Create the pipe used for child output. */
+    /* Create pipe for child stdout and stderr. */
     int pipefd[2];
 
     if (pipe(pipefd) < 0) {
@@ -245,11 +245,7 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
-    /*
-     * Make the parent's read end nonblocking.
-     * This prevents exec_tick() from getting stuck waiting
-     * when there is currently no output available.
-     */
+    /* Set the parent read end to nonblocking mode. */
     int flags = fcntl(pipefd[0], F_GETFL);
 
     if (flags < 0 ||
@@ -280,7 +276,7 @@ int exec_start(const struct job_spec *s)
         _exit(127);
     }
 
-    /* Parent process does not write into the pipe. */
+    /* Parent does not write into the pipe. */
     close(pipefd[1]);
 
     memset(job, 0, sizeof(*job));
@@ -322,11 +318,119 @@ static const char *kill_reason_text(enum kill_reason reason)
 
 
 /*
+ * Apply a resource limit without increasing
+ * the inherited hard limit.
+ */
+static int apply_limit(int resource,
+                       rlim_t soft_limit,
+                       rlim_t hard_limit,
+                       const char *name)
+{
+    struct rlimit old_limit;
+
+    if (getrlimit(resource, &old_limit) < 0) {
+        fprintf(stderr, "getrlimit %s failed: %s\n",
+                name, strerror(errno));
+        return -1;
+    }
+
+    if (hard_limit > old_limit.rlim_max) {
+        hard_limit = old_limit.rlim_max;
+    }
+
+    if (soft_limit > hard_limit) {
+        soft_limit = hard_limit;
+    }
+
+    struct rlimit new_limit;
+
+    new_limit.rlim_cur = soft_limit;
+    new_limit.rlim_max = hard_limit;
+
+    if (setrlimit(resource, &new_limit) < 0) {
+        fprintf(stderr, "setrlimit %s failed: %s\n",
+                name, strerror(errno));
+        return -1;
+    }
+
+    fprintf(stderr, "Applied %s limit\n", name);
+
+    return 0;
+}
+
+
+/*
+ * Apply CPU, memory and process-count limits
+ * before executing the requested program.
+ */
+static int apply_resource_limits(const struct job_spec *s)
+{
+    /* 1. CPU time limit (seconds). */
+    if (s->time_s > 0) {
+        rlim_t cpu_soft = (rlim_t)s->time_s;
+        rlim_t cpu_hard = cpu_soft + 1;
+
+        if (apply_limit(RLIMIT_CPU,
+                        cpu_soft,
+                        cpu_hard,
+                        "CPU") < 0) {
+            return -1;
+        }
+    }
+
+    /* 2. Memory limit (MB converted to bytes). */
+    if (s->ram_mb > 0) {
+
+#ifdef __APPLE__
+        fprintf(stderr,
+                "Warning: RLIMIT_AS memory enforcement "
+                "is unavailable on this macOS implementation\n");
+
+#elif defined(RLIMIT_AS)
+
+        rlim_t memory_limit =
+            (rlim_t)s->ram_mb * 1024 * 1024;
+
+        if (apply_limit(RLIMIT_AS,
+                        memory_limit,
+                        memory_limit,
+                        "memory") < 0) {
+            return -1;
+        }
+
+#else
+        fprintf(stderr,
+                "Warning: RLIMIT_AS is unavailable\n");
+#endif
+    }
+
+    /* 3. Process-count limit. */
+#ifdef RLIMIT_NPROC
+
+    if (apply_limit(RLIMIT_NPROC,
+                    64,
+                    64,
+                    "process count") < 0) {
+        return -1;
+    }
+
+#else
+    fprintf(stderr,
+            "Warning: RLIMIT_NPROC is unavailable\n");
+#endif
+
+    return 0;
+}
+
+
+/*
  * Execute the requested command inside the child process.
- * Redirect both stdout and stderr into the pipe first.
+ * Redirect output, set working directory, apply limits,
+ * and execute the program.
  */
 static void child_exec(const struct job_spec *s, int pipe_write_fd)
 {
+    /* Redirect stdout and stderr into the output pipe. */
     if (dup2(pipe_write_fd, STDOUT_FILENO) < 0) {
         perror("dup2 stdout");
         _exit(126);
@@ -361,6 +465,12 @@ static void child_exec(const struct job_spec *s, int pipe_write_fd)
         _exit(126);
     }
 
+    /* Apply limits before starting the program. */
+    if (apply_resource_limits(s) < 0) {
+        fprintf(stderr, "Could not apply resource limits\n");
+        _exit(126);
+    }
+
     execvp(s->argv[0], s->argv);
 
     perror("execvp");
@@ -369,8 +479,8 @@ static void child_exec(const struct job_spec *s, int pipe_write_fd)
 
 
 /*
- * Read available bytes from the pipe.
- * Save them to output.log and send them to the output callback.
+ * Read available output from the pipe.
+ * Save bytes to output.log and invoke the callback.
  */
 static void drain_output(struct running_job *job)
 {
@@ -384,7 +494,6 @@ static void drain_output(struct running_job *job)
         ssize_t n = read(job->output_fd, buffer, sizeof(buffer));
 
         if (n > 0) {
-            /* Save output to the job's output.log file. */
             if (job->log_fd >= 0) {
                 if (write_all(job->log_fd, buffer, (size_t)n) < 0) {
                     log_line("EXEC", "Could not write job %d output.log: %s",
@@ -395,7 +504,6 @@ static void drain_output(struct running_job *job)
                 }
             }
 
-            /* Send the newly received bytes to the callback. */
             if (output_callback != NULL) {
                 output_callback(job->id, buffer, (size_t)n);
             }
@@ -404,7 +512,6 @@ static void drain_output(struct running_job *job)
         }
 
         if (n == 0) {
-            /* EOF: the child has closed its output pipe. */
             job->output_eof = 1;
 
             close(job->output_fd);
@@ -423,7 +530,6 @@ static void drain_output(struct running_job *job)
         }
 
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            /* No more bytes are available right now. */
             break;
         }
 
@@ -445,7 +551,7 @@ static void drain_output(struct running_job *job)
 }
 
 
-/* Handle a completed child after its output has been drained. */
+/* Finish a job after its output has been drained. */
 static void finish_job(struct running_job *job)
 {
     if (job == NULL) {
@@ -490,7 +596,6 @@ static void finish_job(struct running_job *job)
         close(job->log_fd);
     }
 
-    /* Free the slot before calling the callback. */
     memset(job, 0, sizeof(*job));
 
     if (done_callback != NULL) {
@@ -524,24 +629,17 @@ void exec_on_sigchld(void)
 /* Called periodically by the worker. */
 void exec_tick(void)
 {
-    /*
-     * First, collect output that is already available.
-     */
+    /* Read output already available. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         if (jobs[i].active) {
             drain_output(&jobs[i]);
         }
     }
 
-    /*
-     * Check whether any child has exited.
-     */
+    /* Reap completed children. */
     exec_on_sigchld();
 
-    /*
-     * Drain again because the child may have exited
-     * after producing its final bytes.
-     */
+    /* Drain remaining output before reporting completion. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         if (!jobs[i].active) {
             continue;
@@ -549,11 +647,6 @@ void exec_tick(void)
 
         drain_output(&jobs[i]);
 
-        /*
-         * Do not report completion until:
-         * 1. The child has exited.
-         * 2. All output has been read from the pipe.
-         */
         if (jobs[i].child_exited && jobs[i].output_eof) {
             finish_job(&jobs[i]);
         }
