@@ -21,6 +21,7 @@
 #define EXEC_MAX_JOBS 128
 #define EXEC_PATH_CAP 4096
 #define OUTPUT_BUFFER_SIZE 4096
+#define TERMINATION_GRACE_SECONDS 2
 
 struct running_job {
     int active;
@@ -29,6 +30,9 @@ struct running_job {
 
     int kill_requested;
     enum kill_reason kill_reason;
+
+    struct timespec term_time;
+    int sigkill_sent;
 
     int output_fd;
     int log_fd;
@@ -653,6 +657,53 @@ static int has_timed_out(const struct running_job *job)
     return elapsed_seconds >= job->time_limit_s;
 }
 
+/* Send SIGKILL if the job ignores SIGTERM for too long. */
+static void check_termination_escalation(struct running_job *job)
+{
+    if (job == NULL ||
+        !job->active ||
+        !job->kill_requested ||
+        job->child_exited ||
+        job->sigkill_sent) {
+        return;
+    }
+
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+        log_line("EXEC",
+                 "Could not check termination deadline for job %d: %s",
+                 job->id, strerror(errno));
+        return;
+    }
+
+    time_t elapsed_seconds = now.tv_sec - job->term_time.tv_sec;
+    long elapsed_nanoseconds = now.tv_nsec - job->term_time.tv_nsec;
+
+    if (elapsed_nanoseconds < 0) {
+        elapsed_seconds--;
+    }
+
+    if (elapsed_seconds < TERMINATION_GRACE_SECONDS) {
+        return;
+    }
+
+    if (kill(job->pid, SIGKILL) == 0) {
+        job->sigkill_sent = 1;
+
+        log_line("EXEC",
+                 "Grace period expired; sent SIGKILL to job %d",
+                 job->id);
+    } else if (errno == ESRCH) {
+        /* Process is already gone. Let waitpid collect its status. */
+        job->sigkill_sent = 1;
+    } else {
+        log_line("EXEC",
+                 "Could not send SIGKILL to job %d: %s",
+                 job->id, strerror(errno));
+    }
+}
+
 /* Called periodically by the worker. */
 void exec_tick(void)
 {
@@ -679,8 +730,15 @@ void exec_tick(void)
         }
     }
 
-    /* Reap completed children. */
+    /* Reap completed children first. */
     exec_on_sigchld();
+
+    /* Escalate jobs that have not exited after SIGTERM. */
+    for (int i = 0; i < EXEC_MAX_JOBS; i++) {
+        if (jobs[i].active) {
+            check_termination_escalation(&jobs[i]);
+        }
+    }
 
     /* Drain remaining output before reporting completion. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
@@ -707,8 +765,32 @@ void exec_kill(int id, enum kill_reason reason)
         return;
     }
 
+    /* Do not overwrite the original termination reason. */
+    if (job->kill_requested) {
+        return;
+    }
+
     job->kill_requested = 1;
     job->kill_reason = reason;
+    job->sigkill_sent = 0;
+
+    /* Record when SIGTERM is sent. */
+    if (clock_gettime(CLOCK_MONOTONIC, &job->term_time) < 0) {
+        log_line("EXEC",
+                 "Could not read clock for job %d: %s",
+                 id, strerror(errno));
+
+        /* Without a timestamp, terminate immediately. */
+        if (kill(job->pid, SIGKILL) == 0) {
+            job->sigkill_sent = 1;
+            log_line("EXEC", "Sent SIGKILL to job %d", id);
+        } else {
+            log_line("EXEC", "Could not send SIGKILL to job %d: %s",
+                     id, strerror(errno));
+        }
+
+        return;
+    }
 
     if (kill(job->pid, SIGTERM) < 0) {
         log_line("EXEC", "Could not terminate job %d: %s",
