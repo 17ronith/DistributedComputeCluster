@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <time.h>
 
 #define EXEC_MAX_JOBS 128
 #define EXEC_PATH_CAP 4096
@@ -35,6 +36,8 @@ struct running_job {
 
     int child_exited;
     int wait_status;
+    int time_limit_s;
+    struct timespec start_time;
 };
 
 static struct running_job jobs[EXEC_MAX_JOBS];
@@ -257,6 +260,16 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
+    struct timespec start_time;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start_time) < 0) {
+        perror("clock_gettime");
+        close(pipefd[0]);
+        close(pipefd[1]);
+        close(log_fd);
+        return -1;
+    }
+
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -294,6 +307,9 @@ int exec_start(const struct job_spec *s)
 
     job->child_exited = 0;
     job->wait_status = 0;
+
+    job->time_limit_s = s->time_s;
+    job->start_time = start_time;
 
     log_line("EXEC", "Started job %d with PID %d", s->id, pid);
 
@@ -365,18 +381,6 @@ static int apply_limit(int resource,
  */
 static int apply_resource_limits(const struct job_spec *s)
 {
-    /* 1. CPU time limit (seconds). */
-    if (s->time_s > 0) {
-        rlim_t cpu_soft = (rlim_t)s->time_s;
-        rlim_t cpu_hard = cpu_soft + 1;
-
-        if (apply_limit(RLIMIT_CPU,
-                        cpu_soft,
-                        cpu_hard,
-                        "CPU") < 0) {
-            return -1;
-        }
-    }
 
     /* 2. Memory limit (MB converted to bytes). */
     if (s->ram_mb > 0) {
@@ -625,11 +629,50 @@ void exec_on_sigchld(void)
     }
 }
 
+static int has_timed_out(const struct running_job *job)
+{
+    if (job->time_limit_s <= 0) {
+        return 0;
+    }
+
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+        log_line("EXEC", "Could not read monotonic clock: %s",
+                 strerror(errno));
+        return 0;
+    }
+
+    time_t elapsed_seconds = now.tv_sec - job->start_time.tv_sec;
+    long elapsed_nanoseconds = now.tv_nsec - job->start_time.tv_nsec;
+
+    if (elapsed_nanoseconds < 0) {
+        elapsed_seconds--;
+    }
+
+    return elapsed_seconds >= job->time_limit_s;
+}
 
 /* Called periodically by the worker. */
 void exec_tick(void)
 {
-    /* Read output already available. */
+    /* Check wall-clock time limits. */
+    for (int i = 0; i < EXEC_MAX_JOBS; i++) {
+        if (!jobs[i].active || jobs[i].child_exited) {
+            continue;
+        }
+
+        if (!jobs[i].kill_requested && has_timed_out(&jobs[i])) {
+            log_line("EXEC",
+                     "Job %d exceeded its %d-second time limit",
+                     jobs[i].id,
+                     jobs[i].time_limit_s);
+
+            exec_kill(jobs[i].id, KILL_TIMEOUT);
+        }
+    }
+
+    /* Read available output. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         if (jobs[i].active) {
             drain_output(&jobs[i]);
