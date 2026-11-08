@@ -71,6 +71,21 @@ int main(int argc, char *argv[])
     while (exec_active_count() > 0) {
         exec_tick();
 
+        struct job_telem telemetry[16];
+        int count = exec_telemetry(telemetry, 16);
+
+        for (int i = 0; i < count; i++) {
+            printf(
+                "[TELEMETRY] Job %d | RSS: %llu KB | Peak: %llu KB | "
+                "Faults: %llu | CPU: %llu ms\n",
+                telemetry[i].job_id,
+                (unsigned long long)telemetry[i].rss_kb,
+                (unsigned long long)telemetry[i].peak_kb,
+                (unsigned long long)telemetry[i].faults,
+                (unsigned long long)telemetry[i].cpu_ms
+            );
+        }
+
         struct timespec delay = {
             .tv_sec = 0,
             .tv_nsec = 100000000

@@ -1,4 +1,8 @@
 
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
 #define _POSIX_C_SOURCE 200809L
 
 #include "exec.h"
@@ -17,6 +21,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <time.h>
+#include <mach/mach_time.h>
+
+#ifdef __APPLE__
+#include <libproc.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
 
 #define EXEC_MAX_JOBS 128
 #define EXEC_PATH_CAP 4096
@@ -42,6 +53,10 @@ struct running_job {
     int wait_status;
     int time_limit_s;
     struct timespec start_time;
+    uint64_t rss_kb;
+    uint64_t peak_kb;
+    uint64_t faults;
+    uint64_t cpu_ms;
 };
 
 static struct running_job jobs[EXEC_MAX_JOBS];
@@ -52,6 +67,119 @@ static void finish_job(struct running_job *job);
 
 static out_cb output_callback = NULL;
 static done_cb done_callback = NULL;
+
+#ifdef __APPLE__
+static void collect_process_stats(struct running_job *job)
+{
+    struct proc_taskinfo info;
+
+    int result = proc_pidinfo(
+        job->pid,
+        PROC_PIDTASKINFO,
+        0,
+        &info,
+        sizeof(info)
+    );
+
+    if (result != sizeof(info)) {
+        return;
+    }
+
+    job->rss_kb = info.pti_resident_size / 1024;
+
+    if (job->rss_kb > job->peak_kb) {
+        job->peak_kb = job->rss_kb;
+    }
+
+    job->faults = info.pti_faults;
+
+    uint64_t total_ticks =
+    info.pti_total_user + info.pti_total_system;
+
+    mach_timebase_info_data_t timebase;
+
+    if (mach_timebase_info(&timebase) == KERN_SUCCESS &&
+        timebase.denom != 0) {
+
+        job->cpu_ms = (uint64_t)(
+            (long double)total_ticks *
+            timebase.numer /
+            timebase.denom /
+            1000000.0L
+        );
+    }
+}
+#endif
+
+#ifdef __linux__
+static void collect_process_stats(struct running_job *job)
+{
+    char path[64];
+    char line[1024];
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", job->pid);
+
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) {
+        return;
+    }
+
+    if (fgets(line, sizeof(line), fp) == NULL) {
+        fclose(fp);
+        return;
+    }
+
+    fclose(fp);
+
+    // The process name is inside parentheses and may contain spaces.
+    char *end = strrchr(line, ')');
+    if (end == NULL) {
+        return;
+    }
+
+    char *saveptr;
+    char *token = strtok_r(end + 2, " ", &saveptr);
+
+    unsigned long long minflt = 0;
+    unsigned long long majflt = 0;
+    unsigned long long utime = 0;
+    unsigned long long stime = 0;
+    long long rss_pages = 0;
+
+    for (int field = 3; token != NULL; field++) {
+        switch (field) {
+            case 10: minflt = strtoull(token, NULL, 10); break;
+            case 12: majflt = strtoull(token, NULL, 10); break;
+            case 14: utime = strtoull(token, NULL, 10); break;
+            case 15: stime = strtoull(token, NULL, 10); break;
+            case 24: rss_pages = strtoll(token, NULL, 10); break;
+        }
+
+        token = strtok_r(NULL, " ", &saveptr);
+    }
+
+    long page_size = sysconf(_SC_PAGESIZE);
+    long ticks_per_second = sysconf(_SC_CLK_TCK);
+
+    if (page_size <= 0 || ticks_per_second <= 0) {
+        return;
+    }
+
+    job->rss_kb = rss_pages > 0
+        ? (uint64_t)rss_pages * (uint64_t)page_size / 1024
+        : 0;
+
+    if (job->rss_kb > job->peak_kb) {
+        job->peak_kb = job->rss_kb;
+    }
+
+    job->faults = minflt + majflt;
+
+    job->cpu_ms = (utime + stime) * 1000 / ticks_per_second;
+}
+#endif
+
+
 
 
 /* Construct the job directory path. */
@@ -603,11 +731,12 @@ static void finish_job(struct running_job *job)
     if (job->log_fd >= 0) {
         close(job->log_fd);
     }
+    unsigned long peak_kb = (unsigned long)job->peak_kb;
 
     memset(job, 0, sizeof(*job));
 
     if (done_callback != NULL) {
-        done_callback(id, ok, exit_code, signal_number, 0, reason);
+        done_callback(id, ok, exit_code, signal_number, peak_kb, reason);
     }
 }
 
@@ -712,6 +841,8 @@ void exec_tick(void)
         if (!jobs[i].active || jobs[i].child_exited) {
             continue;
         }
+        
+        collect_process_stats(&jobs[i]);
 
         if (!jobs[i].kill_requested && has_timed_out(&jobs[i])) {
             log_line("EXEC",
@@ -827,7 +958,6 @@ int exec_active_count(void)
 }
 
 
-/* Temporary telemetry implementation. */
 int exec_telemetry(struct job_telem *out, int max)
 {
     if (out == NULL || max <= 0) {
@@ -842,10 +972,10 @@ int exec_telemetry(struct job_telem *out, int max)
         }
 
         out[count].job_id = jobs[i].id;
-        out[count].rss_kb = 0;
-        out[count].peak_kb = 0;
-        out[count].faults = 0;
-        out[count].cpu_ms = 0;
+        out[count].rss_kb = jobs[i].rss_kb;
+        out[count].peak_kb = jobs[i].peak_kb;
+        out[count].faults = jobs[i].faults;
+        out[count].cpu_ms = jobs[i].cpu_ms;
 
         count++;
     }

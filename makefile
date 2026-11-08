@@ -1,4 +1,4 @@
-SUBDIRS := common $(filter-out common,$(patsubst %/,%,$(dir $(wildcard */Makefile))))
+SUBDIRS := common $(filter-out common,$(patsubst %/,%,$(dir $(wildcard */Makefile */makefile))))
 
 .PHONY: all clean test $(SUBDIRS)
 
