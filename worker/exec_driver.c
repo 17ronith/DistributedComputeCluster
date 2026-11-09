@@ -91,6 +91,10 @@ int main(int argc, char *argv[])
             .tv_nsec = 100000000
         };
 
+                if (exec_active_count() == 0) {
+            break;
+        }
+
         nanosleep(&delay, NULL);
     }
 

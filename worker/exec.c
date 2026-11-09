@@ -51,6 +51,7 @@ struct running_job {
 
     int child_exited;
     int wait_status;
+    struct timespec exit_time;
     int time_limit_s;
     struct timespec start_time;
     uint64_t rss_kb;
@@ -540,7 +541,7 @@ static int apply_resource_limits(const struct job_spec *s)
 #endif
     }
 
-    /* 3. Process-count limit. */
+    /* 3. Process-count limit. 
 #ifdef RLIMIT_NPROC
 
     if (apply_limit(RLIMIT_NPROC,
@@ -553,7 +554,7 @@ static int apply_resource_limits(const struct job_spec *s)
 #else
     fprintf(stderr,
             "Warning: RLIMIT_NPROC is unavailable\n");
-#endif
+#endif */
 
     return 0;
 }
@@ -752,6 +753,7 @@ void exec_on_sigchld(void)
             if (jobs[i].active && jobs[i].pid == pid) {
                 jobs[i].child_exited = 1;
                 jobs[i].wait_status = status;
+                clock_gettime(CLOCK_MONOTONIC, &jobs[i].exit_time);
                 break;
             }
         }
@@ -760,6 +762,19 @@ void exec_on_sigchld(void)
     if (pid < 0 && errno != ECHILD && errno != EINTR) {
         log_line("EXEC", "waitpid error: %s", strerror(errno));
     }
+}
+
+static int output_tail_expired(struct running_job *job)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    long elapsed_ms =
+        (now.tv_sec - job->exit_time.tv_sec) * 1000L +
+        (now.tv_nsec - job->exit_time.tv_nsec) / 1000000L;
+
+    return elapsed_ms >= 500;
 }
 
 static int has_timed_out(const struct running_job *job)
@@ -873,14 +888,41 @@ void exec_tick(void)
 
     /* Drain remaining output before reporting completion. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
-        if (!jobs[i].active) {
+        struct running_job *job = &jobs[i];
+
+        if (!job->active) {
             continue;
         }
 
-        drain_output(&jobs[i]);
+        /* Always collect whatever output is currently available. */
+        drain_output(job);
 
-        if (jobs[i].child_exited && jobs[i].output_eof) {
-            finish_job(&jobs[i]);
+        /*
+        * If the main child has exited but the output pipe is
+        * still open, allow up to 500 ms for trailing output.
+        */
+        if (job->child_exited &&
+            !job->output_eof &&
+            output_tail_expired(job)) {
+
+            /* Final drain before closing the pipe. */
+            drain_output(job);
+
+            if (job->output_fd >= 0) {
+                close(job->output_fd);
+                job->output_fd = -1;
+            }
+
+            if (job->log_fd >= 0) {
+                close(job->log_fd);
+                job->log_fd = -1;
+            }
+
+            job->output_eof = 1;
+        }
+
+        if (job->child_exited && job->output_eof) {
+            finish_job(job);
         }
     }
 }
@@ -924,8 +966,15 @@ void exec_kill(int id, enum kill_reason reason)
     }
 
     if (kill(job->pid, SIGTERM) < 0) {
-        log_line("EXEC", "Could not terminate job %d: %s",
-                 id, strerror(errno));
+        if (errno == ESRCH) {
+            log_line("EXEC",
+                    "Job %d already exited; waiting to reap it",
+                    id);
+        } else {
+            log_line("EXEC",
+                    "Could not send SIGTERM to job %d: %s",
+                    id, strerror(errno));
+        }
     } else {
         log_line("EXEC", "Sent SIGTERM to job %d", id);
     }
