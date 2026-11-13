@@ -154,6 +154,7 @@ int exec_start(const struct job_spec *s) {
     }
     if (pid == 0) {
         // Child: move into the job folder, send all output to output.log, run.
+        setpgid(0, 0);  
         if (chdir(j->dir) < 0) _exit(127);
         setenv("OSN_CHECKPOINT_DIR", ckpt, 1);
         int out = open(OSN_OUTPUT_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -164,7 +165,7 @@ int exec_start(const struct job_spec *s) {
         execvp(run_as, s->argv);
         _exit(127);   // only reached if the program couldn't be started
     }
-
+    setpgid(pid, pid);
     j->used = 1;
     j->pid = pid;
     j->start_ms = now_ms();
@@ -178,10 +179,10 @@ void exec_kill(int id, enum kill_reason r) {
     j->killed = 1;
     j->reason = r;
     if (r == KILL_MIGRATE) {
-        kill(j->pid, SIGTERM);   // ask nicely, force-kill later in exec_tick
+        kill(-j->pid, SIGTERM);   // ask nicely, force-kill later in exec_tick
         j->sigkill_at_ms = now_ms() + OSN_MIGRATE_GRACE_S * 1000L;
     } else {
-        kill(j->pid, SIGKILL);
+        kill(-j->pid, SIGKILL);
     }
 }
 
@@ -197,7 +198,7 @@ void exec_tick(void) {
         if (!j->used) continue;
         pump_output(j);
         if (j->sigkill_at_ms && t >= j->sigkill_at_ms) {
-            kill(j->pid, SIGKILL);
+            kill(-j->pid, SIGKILL);
             j->sigkill_at_ms = 0;
         }
         if (!j->killed && j->deadline_ms && t >= j->deadline_ms)
@@ -259,9 +260,7 @@ int exec_active_count(void) {
     return n;
 }
 
-// ===================================================================
-// Draining
-// ===================================================================
+
 
 static volatile sig_atomic_t drain_flag;
 static int drain_fired;

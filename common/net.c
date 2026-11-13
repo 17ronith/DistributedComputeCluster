@@ -181,6 +181,11 @@ int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+static int cloexec(int fd) {
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
 // Let several programs share the discovery port.
 static void reuse(int fd) {
     int on = 1;
@@ -191,7 +196,7 @@ static void reuse(int fd) {
 }
 
 int tcp_listen(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+     int fd = cloexec(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return -1;
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);   // restart without "address in use"
@@ -209,7 +214,7 @@ int tcp_listen(uint16_t port) {
 int tcp_accept(int lfd, char *ip, size_t iplen) {
     struct sockaddr_in a;
     socklen_t al = sizeof a;
-    int fd = accept(lfd, (struct sockaddr *)&a, &al);
+        int fd = cloexec(accept(lfd, (struct sockaddr *)&a, &al));
     if (fd < 0) return -1;
     if (set_nonblock(fd) < 0) { close(fd); return -1; }
     if (ip && iplen) inet_ntop(AF_INET, &a.sin_addr, ip, (socklen_t)iplen);
@@ -233,7 +238,7 @@ int tcp_connect(const char *ip, uint16_t port) {
 
 
 int discovery_open(uint16_t disc_port) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+     int fd = cloexec(socket(AF_INET, SOCK_DGRAM, 0));
     if (fd < 0) return -1;
     reuse(fd);
     struct sockaddr_in a = { .sin_family = AF_INET,
@@ -270,7 +275,7 @@ static void send_request(int fd, in_addr_t addr, uint16_t port) {
 }
 
 int discover(uint16_t disc_port, char *ip_out, size_t iplen, uint16_t *port_out) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = cloexec(socket(AF_INET, SOCK_DGRAM, 0));
     if (fd < 0) return -1;
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
