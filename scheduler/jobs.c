@@ -1,27 +1,32 @@
 #include "scheduler.h"
 #include "log.h"
- 
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
- 
+
 // Job N lives at jobs[N - 1]. Jobs are never deleted, so IDs stay valid.
 static struct job **jobs;
 static int njobs, cap;
- 
+
 struct job *job_get(int id) {
     return (id >= 1 && id <= njobs) ? jobs[id - 1] : NULL;
 }
- 
+
 int job_count(void) { return njobs; }
- 
+
 int jobs_queued(void) {
     int n = 0;
     for (int k = 0; k < njobs; k++) n += (jobs[k]->state == JOB_QUEUED);
     return n;
 }
- 
+
+int job_is_over(const struct job *j) {
+    return j->state == JOB_COMPLETED || j->state == JOB_FAILED ||
+           j->state == JOB_CANCELLED || j->state == JOB_FAILED_PERMANENT;
+}
+
 static struct job *job_new(void) {
     if (njobs == cap) {
         cap = cap ? cap * 2 : 64;
@@ -34,13 +39,13 @@ static struct job *job_new(void) {
     jobs[njobs - 1] = j;
     return j;
 }
- 
+
 void job_set_state(struct job *j, enum job_state s) {
     log_line("SCHEDULER", "Job %d %s -> %s", j->id, job_state_name(j->state), job_state_name(s));
     j->state = s;
     if (s == JOB_QUEUED) j->queued_ms = now_ms();
 }
- 
+
 // Reads a whole number from s into *out. 0 if it isn't one.
 static int to_int(const char *s, int *out) {
     if (!s) return 0;
@@ -50,16 +55,16 @@ static int to_int(const char *s, int *out) {
     *out = (int)v;
     return 1;
 }
- 
+
 // SUBMIT <binary> -cores N -ram MB -time S -prio P [-gpu N]
 void job_submit(int peer, const char *args) {
     struct peer *p = &g_peers[peer];
     char copy[OSN_MAX_LINE];
     snprintf(copy, sizeof copy, "%s", args);
- 
+
     char *save, *path = strtok_r(copy, " ", &save);
     if (!path) { line_sendf(&p->c, "%s Usage: submit <binary> <flags>", TXT_ERR); return; }
- 
+
     int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0;
     for (char *flag; (flag = strtok_r(NULL, " ", &save)); ) {
         char *val = strtok_r(NULL, " ", &save);
@@ -75,14 +80,14 @@ void job_submit(int peer, const char *args) {
         }
         if (!ok) { line_sendf(&p->c, "%s %s needs a whole number", TXT_ERR, flag); return; }
     }
- 
+
     if (cores < 1 || ram < 1 || tm < 1 || prio < 1) {
         line_sendf(&p->c, "%s -cores, -ram, -time and -prio are required and must be positive", TXT_ERR);
         return;
     }
     if (prio > 3) { line_sendf(&p->c, "%s -prio must be 1, 2 or 3", TXT_ERR); return; }
     if (gpu < 0) { line_sendf(&p->c, "%s -gpu can't be negative", TXT_ERR); return; }
- 
+
     // A path with a slash is a file we send to the worker; "ls" is just run by name.
     int is_file = strchr(path, '/') != NULL;
     if (is_file && access(path, R_OK) != 0) {
@@ -90,13 +95,13 @@ void job_submit(int peer, const char *args) {
         return;
     }
     if (strlen(path) >= OSN_MAX_NAME) { line_sendf(&p->c, "%s Path too long", TXT_ERR); return; }
- 
+
     if (jobs_queued() >= OSN_QUEUE_CAPACITY) {
         log_line("SCHEDULER", "Submit by %s rejected: queue full (%d jobs)", p->user, OSN_QUEUE_CAPACITY);
         line_sendf(&p->c, "%s %s", TXT_ERR, TXT_QUEUE_FULL);
         return;
     }
- 
+
     struct job *j = job_new();
     snprintf(j->user, sizeof j->user, "%s", p->user);
     snprintf(j->path, sizeof j->path, "%s", path);
@@ -105,30 +110,31 @@ void job_submit(int peer, const char *args) {
     j->state = JOB_QUEUED;
     j->queued_ms = now_ms();
     j->exit_code = -1;
- 
+
     log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU)",
              j->id, j->user, j->path, cores, ram, tm, prio, gpu);
     line_sendf(&p->c, "%s %s %d %s", TXT_OK, TXT_SUBMITTED, j->id, job_state_name(j->state));
     sched_request();
 }
- 
-// Keep only the last 64 KB, so "logs" always has something to show.
+
+// and pass new output straight on to anyone following.
 void job_add_output(struct job *j, const char *data, size_t n) {
     buf_append(&j->log, data, n);
     if (j->log.len > OSN_LOG_BUFFER_BYTES)
         buf_consume(&j->log, j->log.len - OSN_LOG_BUFFER_BYTES);
+    logs_new_output(j, data, n);
 }
- 
+
 void job_finished(int worker_id, const struct msg_job_done *d) {
     struct job *j = job_get(d->job_id);
     if (!j || j->worker_id != worker_id || j->state != JOB_RUNNING) return;
- 
+
     worker_release(worker_id, j);
     j->exit_code = d->exit_code;
     j->signal = d->signal;
-    j->peak_kb = (unsigned long)d->peak_kb;
+    if (d->peak_kb) j->peak_kb = (unsigned long)d->peak_kb;
     snprintf(j->reason, sizeof j->reason, "%.*s", (int)sizeof d->reason, d->reason);
- 
+
     if (d->ok) {
         job_set_state(j, JOB_COMPLETED);
         send_event_to_user(j->user, "Job %d COMPLETED successfully.", j->id);
@@ -137,22 +143,90 @@ void job_finished(int worker_id, const struct msg_job_done *d) {
         log_line("SCHEDULER", "Job %d failed on Worker %d: %s", j->id, worker_id, j->reason);
         send_event_to_user(j->user, "Job %d FAILED. Reason: %s.", j->id, j->reason);
     }
+    logs_job_over(j);
     sched_request();   // its cores are free again
 }
- 
+
+// Its worker died. Try again elsewhere, unless it has used up its attempts.
+void job_rescue(struct job *j) {
+    j->worker_id = 0;
+    j->rss_kb = j->faults = j->cpu_ms = 0;
+
+    if (j->attempts >= OSN_RETRY_LIMIT) {
+        log_line("SCHEDULER", "Job %d RUNNING -> LOST -> FAILED_PERMANENT (%d attempts used)",
+                 j->id, j->attempts);
+        j->state = JOB_FAILED_PERMANENT;
+        snprintf(j->reason, sizeof j->reason, "Its worker died on all %d attempts", j->attempts);
+        send_event_to_user(j->user, "Job %d FAILED_PERMANENT: its worker died on all %d attempts.",
+                           j->id, j->attempts);
+        logs_job_over(j);
+        return;
+    }
+    log_line("SCHEDULER", "Job %d RUNNING -> LOST -> QUEUED", j->id);
+    j->state = JOB_QUEUED;
+    j->queued_ms = now_ms();
+    send_event_to_user(j->user, "Job %d (attempt %d) moved back to QUEUED.", j->id, j->attempts);
+}
+
+// CANCEL <job_id> (5C). Only the job's owner may cancel it.
+void job_cancel(int peer, int id) {
+    struct peer *p = &g_peers[peer];
+    struct job *j = job_get(id);
+    if (!j) { line_sendf(&p->c, "%s No job with ID %d", TXT_ERR, id); return; }
+    if (strcmp(j->user, p->user) != 0) {
+        line_sendf(&p->c, "%s Job %d belongs to %s", TXT_ERR, id, j->user);
+        return;
+    }
+    if (job_is_over(j)) {
+        line_sendf(&p->c, "%s Job %d is already %s", TXT_ERR, id, job_state_name(j->state));
+        return;
+    }
+
+    enum job_state old = j->state;
+    if (old == JOB_RUNNING) {
+        // Tell the worker to kill it. Its resources come back now, not when
+        // the worker confirms, so a slow or dead worker can't hold them.
+        struct worker *w = worker_get(j->worker_id);
+        if (w && w->peer >= 0) {
+            struct msg_kill_job k = { j->id, KILL_CANCEL };
+            frame_send(&g_peers[w->peer].c, MSG_KILL_JOB, &k, sizeof k);
+        }
+        worker_release(j->worker_id, j);
+        log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (kill sent, requested by %s)", j->id, p->user);
+    } else {
+        log_line("SCHEDULER", "Job %d %s -> CANCELLED (requested by %s)",
+                 j->id, job_state_name(old), p->user);
+    }
+    j->state = JOB_CANCELLED;
+    snprintf(j->reason, sizeof j->reason, "Cancelled by %s", p->user);
+
+    line_sendf(&p->c, "%s Job %d cancelled", TXT_OK, j->id);
+    send_event_to_user(j->user, "Job %d %s -> CANCELLED (requested by %s).",
+                       j->id, job_state_name(old), p->user);
+    logs_job_over(j);
+    sched_request();
+}
+
+// STATUS <job_id>, laid out like the spec's example in 5D.
 void job_status(int peer, int id) {
     struct conn *c = &g_peers[peer].c;
     struct job *j = job_get(id);
     if (!j) { line_sendf(c, "%s No job with ID %d", TXT_ERR, id); return; }
- 
-    line_sendf(c, "%s [Job %d] Status: %s", TXT_LINE, j->id, job_state_name(j->state));
-    line_sendf(c, "%s [Job %d] User: %s", TXT_LINE, j->id, j->user);
-    line_sendf(c, "%s [Job %d] Program: %s", TXT_LINE, j->id, j->path);
-    line_sendf(c, "%s [Job %d] Requested: %d cores, %dMB RAM, %ds, prio %d, %d GPU",
-               TXT_LINE, j->id, j->cores, j->ram_mb, j->time_s, j->prio, j->gpu);
-    if (j->worker_id) line_sendf(c, "%s [Job %d] Assigned to: Worker %d", TXT_LINE, j->id, j->worker_id);
+
+    line_sendf(c, "%s Job %d [%s]", TXT_LINE, j->id, job_state_name(j->state));
+    line_sendf(c, "%s - User: %s", TXT_LINE, j->user);
+    line_sendf(c, "%s - Program: %s", TXT_LINE, j->path);
+    if (j->state == JOB_RUNNING) {
+        line_sendf(c, "%s - Current RAM: %luMB / %dMB Limit", TXT_LINE, j->rss_kb / 1024, j->ram_mb);
+        line_sendf(c, "%s - Page Faults: %lu", TXT_LINE, j->faults);
+        line_sendf(c, "%s - CPU Time: %.1fs", TXT_LINE, j->cpu_ms / 1000.0);
+    } else if (job_is_over(j) && j->peak_kb) {
+        line_sendf(c, "%s - Peak RAM: %luMB / %dMB Limit", TXT_LINE, j->peak_kb / 1024, j->ram_mb);
+    }
+    if (j->attempts > 1) line_sendf(c, "%s - Attempts: %d", TXT_LINE, j->attempts);
+    if (j->reason[0]) line_sendf(c, "%s - Reason: %s", TXT_LINE, j->reason);
+
+    if (j->state == JOB_RUNNING) line_sendf(c, "%s [Job %d] Assigned to: Worker %d", TXT_LINE, j->id, j->worker_id);
     else line_sendf(c, "%s [Job %d] Assigned to: None", TXT_LINE, j->id);
-    if (j->state == JOB_FAILED && j->reason[0])
-        line_sendf(c, "%s [Job %d] Reason: %s", TXT_LINE, j->id, j->reason);
     line_sendf(c, "%s", TXT_END);
 }
