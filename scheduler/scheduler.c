@@ -31,7 +31,7 @@ static int compare_jobs(const void *a, const void *b) {
 }
 
 static int fits(const struct worker *w, const struct job *j) {
-    return w->state == WORKER_ALIVE && w->free_cores >= j->cores &&
+    return w->state == WORKER_ALIVE && w->peer >= 0 && w->free_cores >= j->cores &&
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
@@ -98,7 +98,11 @@ static void start_job(struct job *j, struct worker *w) {
     j->worker_id = w->id;
     j->attempts++;
     job_set_state(j, JOB_RUNNING);
-    send_event_to_user(j->user, "Job %d RUNNING on Worker %d.", j->id, w->id);
+        if (j->attempts > 1)   
+        send_event_to_user(j->user, "Job %d (attempt %d) RUNNING on Worker %d.", j->id, j->attempts, w->id);
+    else
+        send_event_to_user(j->user, "Job %d RUNNING on Worker %d.", j->id, w->id);
+
 }
 
 static void run_pass(void) {
