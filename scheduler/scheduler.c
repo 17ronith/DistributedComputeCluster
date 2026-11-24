@@ -79,6 +79,7 @@ static void start_job(struct job *j, struct worker *w) {
         snprintf(j->reason, sizeof j->reason, "Scheduler couldn't read %.150s", j->path);
         job_set_state(j, JOB_FAILED);
         send_event_to_user(j->user, "Job %d FAILED. Reason: %s.", j->id, j->reason);
+        job_ended(j);   // cancels anything waiting on it
         return;
     }
 
