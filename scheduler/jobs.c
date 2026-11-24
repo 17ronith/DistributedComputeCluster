@@ -65,20 +65,27 @@ void job_submit(int peer, const char *args) {
     char *save, *path = strtok_r(copy, " ", &save);
     if (!path) { line_sendf(&p->c, "%s Usage: submit <binary> <flags>", TXT_ERR); return; }
 
-    int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0;
+    int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0, group = 0;
+    const char *deps_list = NULL;
     for (char *flag; (flag = strtok_r(NULL, " ", &save)); ) {
         char *val = strtok_r(NULL, " ", &save);
         int ok;
+        if (strcmp(flag, "-depends-on") == 0) {
+            if (!val) { line_sendf(&p->c, "%s -depends-on needs a list like 1,2,g3", TXT_ERR); return; }
+            deps_list = val;
+            continue;
+        }
         if (strcmp(flag, "-cores") == 0) ok = to_int(val, &cores);
         else if (strcmp(flag, "-ram") == 0) ok = to_int(val, &ram);
         else if (strcmp(flag, "-time") == 0) ok = to_int(val, &tm);
         else if (strcmp(flag, "-prio") == 0) ok = to_int(val, &prio);
         else if (strcmp(flag, "-gpu") == 0) ok = to_int(val, &gpu);
+        else if (strcmp(flag, "-group") == 0) ok = to_int(val, &group) && group >= 1;
         else {
             line_sendf(&p->c, "%s Unknown or unsupported flag %s", TXT_ERR, flag);
             return;
         }
-        if (!ok) { line_sendf(&p->c, "%s %s needs a whole number", TXT_ERR, flag); return; }
+        if (!ok) { line_sendf(&p->c, "%s %s needs a positive whole number", TXT_ERR, flag); return; }
     }
 
     if (cores < 1 || ram < 1 || tm < 1 || prio < 1) {
@@ -102,22 +109,52 @@ void job_submit(int peer, const char *args) {
         return;
     }
 
+    // Dependencies must point at jobs or groups that exist right now 
+    int *deps = NULL, ndeps = 0;
+    if (deps_list) {
+        char err[128];
+        ndeps = deps_parse(deps_list, &deps, err, sizeof err);
+        if (ndeps < 0) { line_sendf(&p->c, "%s %s", TXT_ERR, err); return; }
+    }
+
     struct job *j = job_new();
     snprintf(j->user, sizeof j->user, "%s", p->user);
     snprintf(j->path, sizeof j->path, "%s", path);
     j->is_file = is_file;
     j->cores = cores; j->ram_mb = ram; j->time_s = tm; j->prio = prio; j->gpu = gpu;
-    j->state = JOB_QUEUED;
+    j->group = group;
+    j->deps = deps;
+    j->ndeps = ndeps;
+    j->state = ndeps ? JOB_WAITING : JOB_QUEUED;
     j->queued_ms = now_ms();
     j->exit_code = -1;
 
-    log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU)",
-             j->id, j->user, j->path, cores, ram, tm, prio, gpu);
-    line_sendf(&p->c, "%s %s %d %s", TXT_OK, TXT_SUBMITTED, j->id, job_state_name(j->state));
+    log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU) -> %s",
+             j->id, j->user, j->path, cores, ram, tm, prio, gpu, job_state_name(j->state));
+
+    if (ndeps) {
+        // "OK SUBMITTED 7 WAITING 1,2,5"
+        char ids[OSN_MAX_LINE] = "";
+        size_t len = 0;
+        for (int k = 0; k < ndeps && len < sizeof ids - 16; k++)
+            len += (size_t)snprintf(ids + len, sizeof ids - len, "%s%d", k ? "," : "", deps[k]);
+        line_sendf(&p->c, "%s %s %d %s %s", TXT_OK, TXT_SUBMITTED, j->id, job_state_name(JOB_WAITING), ids);
+        deps_after_submit(j);   // they may all be finished already
+    } else {
+        line_sendf(&p->c, "%s %s %d %s", TXT_OK, TXT_SUBMITTED, j->id, job_state_name(j->state));
+    }
     sched_request();
 }
 
-// and pass new output straight on to anyone following.
+// Every final state goes through here: end log follows, then wake or
+// cancel whatever was waiting on this job
+void job_ended(struct job *j) {
+    logs_job_over(j);
+    deps_job_over(j);
+}
+
+// Keep only the last 64 KB, so "logs" always has something to show,
+// and pass new output straight on to anyone following
 void job_add_output(struct job *j, const char *data, size_t n) {
     buf_append(&j->log, data, n);
     if (j->log.len > OSN_LOG_BUFFER_BYTES)
@@ -143,11 +180,11 @@ void job_finished(int worker_id, const struct msg_job_done *d) {
         log_line("SCHEDULER", "Job %d failed on Worker %d: %s", j->id, worker_id, j->reason);
         send_event_to_user(j->user, "Job %d FAILED. Reason: %s.", j->id, j->reason);
     }
-    logs_job_over(j);
+    job_ended(j);
     sched_request();   // its cores are free again
 }
 
-// Its worker died. Try again elsewhere, unless it has used up its attempts.
+// Its worker died (4C). Try again elsewhere, unless it has used up its attempts.
 void job_rescue(struct job *j) {
     j->worker_id = 0;
     j->rss_kb = j->faults = j->cpu_ms = 0;
@@ -159,7 +196,7 @@ void job_rescue(struct job *j) {
         snprintf(j->reason, sizeof j->reason, "Its worker died on all %d attempts", j->attempts);
         send_event_to_user(j->user, "Job %d FAILED_PERMANENT: its worker died on all %d attempts.",
                            j->id, j->attempts);
-        logs_job_over(j);
+        job_ended(j);
         return;
     }
     log_line("SCHEDULER", "Job %d RUNNING -> LOST -> QUEUED", j->id);
@@ -168,7 +205,7 @@ void job_rescue(struct job *j) {
     send_event_to_user(j->user, "Job %d (attempt %d) moved back to QUEUED.", j->id, j->attempts);
 }
 
-// CANCEL <job_id> (5C). Only the job's owner may cancel it.
+// CANCEL <job_id> Only the job's owner may cancel it.
 void job_cancel(int peer, int id) {
     struct peer *p = &g_peers[peer];
     struct job *j = job_get(id);
@@ -203,7 +240,7 @@ void job_cancel(int peer, int id) {
     line_sendf(&p->c, "%s Job %d cancelled", TXT_OK, j->id);
     send_event_to_user(j->user, "Job %d %s -> CANCELLED (requested by %s).",
                        j->id, job_state_name(old), p->user);
-    logs_job_over(j);
+    job_ended(j);
     sched_request();
 }
 
@@ -225,6 +262,17 @@ void job_status(int peer, int id) {
     }
     if (j->attempts > 1) line_sendf(c, "%s - Attempts: %d", TXT_LINE, j->attempts);
     if (j->reason[0]) line_sendf(c, "%s - Reason: %s", TXT_LINE, j->reason);
+    if (j->group) line_sendf(c, "%s - Group: %d", TXT_LINE, j->group);
+
+    // For WAITING jobs: which dependencies are still unfinished
+    if (j->state == JOB_WAITING) {
+        char ids[OSN_MAX_LINE] = "";
+        size_t len = 0;
+        for (int k = 0; k < j->ndeps && len < sizeof ids - 16; k++)
+            if (job_get(j->deps[k])->state != JOB_COMPLETED)
+                len += (size_t)snprintf(ids + len, sizeof ids - len, "%sJob %d", len ? ", " : "", j->deps[k]);
+        line_sendf(c, "%s - Waiting on: %s", TXT_LINE, ids);
+    }
 
     if (j->state == JOB_RUNNING) line_sendf(c, "%s [Job %d] Assigned to: Worker %d", TXT_LINE, j->id, j->worker_id);
     else line_sendf(c, "%s [Job %d] Assigned to: None", TXT_LINE, j->id);

@@ -26,7 +26,13 @@ struct job {
     char   reason[OSN_MAX_REASON];  // why it failed
     struct buf log;                 // last 64 KB of output
 
+    // Live numbers from heartbeats (5D)
     unsigned long rss_kb, peak_kb, faults, cpu_ms;
+
+    // Dependencies and groups (8)
+    int    group;                   // 0 = no group
+    int   *deps;                    // job IDs it waits for, fixed at submit
+    int    ndeps;
 };
 
 struct worker {
@@ -78,15 +84,21 @@ void job_submit(int peer, const char *args);  // handles a SUBMIT line
 void job_set_state(struct job *j, enum job_state s);
 void job_add_output(struct job *j, const char *data, size_t n);
 void job_finished(int worker_id, const struct msg_job_done *d);
+void job_ended(struct job *j);                // call whenever a job reaches a final state
 void job_rescue(struct job *j);               // its worker died: RUNNING -> LOST -> QUEUED
 void job_cancel(int peer, int id);            // handles a CANCEL line
 void job_status(int peer, int id);            // handles a STATUS line
 
-//  for  logs.c: 
+//    logs.c: "logs" and "logs -f" (section 6)  
 void logs_request(int peer, int id, int follow);
 void logs_unfollow(int peer, int id);
 void logs_new_output(const struct job *j, const char *data, size_t n);
 void logs_job_over(const struct job *j);      // ends everyone's follow with a footer
+
+//   deps.c: dependencies and groups (section 8)  
+int  deps_parse(const char *list, int **out, char *err, size_t errlen);
+void deps_after_submit(struct job *j);        // its dependencies may already be done
+void deps_job_over(const struct job *done);   // wake or cancel jobs waiting on it
 
 //   workers.c: the worker table  
 struct worker *worker_get(int id);
@@ -100,7 +112,7 @@ void worker_lost(int id);                     // its connection closed
 void workers_check(void);                     // missed heartbeats (main loop)
 void worker_nodes(int peer);                  // handles a NODES line
 
-void sched_request(void);                    
+void sched_request(void);                     // "something changed, try soon"
 void sched_maybe_run(void);                   // runs a pass if needed (main loop)
 
 #endif 
