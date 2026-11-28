@@ -1,4 +1,3 @@
-
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -21,13 +20,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <time.h>
-#include <mach/mach_time.h>
 
 #ifdef __APPLE__
 #include <libproc.h>
-#elif defined(__linux__)
-#include <sys/sysinfo.h>
+#include <mach/mach_time.h>
 #endif
+
+#include "jobsetup.h"
 
 #define EXEC_MAX_JOBS 128
 #define EXEC_PATH_CAP 4096
@@ -53,6 +52,7 @@ struct running_job {
     int wait_status;
     struct timespec exit_time;
     int time_limit_s;
+    int ram_mb;
     struct timespec start_time;
     uint64_t rss_kb;
     uint64_t peak_kb;
@@ -62,7 +62,6 @@ struct running_job {
 
 static struct running_job jobs[EXEC_MAX_JOBS];
 
-static void child_exec(const struct job_spec *s, int pipe_write_fd);
 static void drain_output(struct running_job *job);
 static void finish_job(struct running_job *job);
 
@@ -181,80 +180,6 @@ static void collect_process_stats(struct running_job *job)
 #endif
 
 
-
-
-/* Construct the job directory path. */
-static int get_job_dir(int id, char *buf, size_t cap)
-{
-    int n = snprintf(buf, cap, "/tmp/osn_job_%d", id);
-
-    if (n < 0 || (size_t)n >= cap) {
-        return -1;
-    }
-
-    return 0;
-}
-
-
-/* Create the job and checkpoint directories. */
-static int create_job_dirs(int id)
-{
-    char job_dir[EXEC_PATH_CAP];
-    char checkpoint_dir[EXEC_PATH_CAP];
-
-    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0) {
-        return -1;
-    }
-
-    int n = snprintf(checkpoint_dir, sizeof(checkpoint_dir),
-                     "%s/checkpoint", job_dir);
-
-    if (n < 0 || (size_t)n >= sizeof(checkpoint_dir)) {
-        return -1;
-    }
-
-    if (mkdir(job_dir, 0700) < 0) {
-        if (errno != EEXIST) {
-            perror("mkdir job directory");
-            return -1;
-        }
-
-        struct stat st;
-
-        if (stat(job_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
-            fprintf(stderr, "Invalid job directory: %s\n", job_dir);
-            return -1;
-        }
-    }
-
-    if (chmod(job_dir, 0700) < 0) {
-        perror("chmod job directory");
-        return -1;
-    }
-
-    if (mkdir(checkpoint_dir, 0700) < 0 && errno != EEXIST) {
-        perror("mkdir checkpoint directory");
-        return -1;
-    }
-
-    struct stat st;
-
-    if (stat(checkpoint_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "Invalid checkpoint directory\n");
-        return -1;
-    }
-
-    if (chmod(checkpoint_dir, 0700) < 0) {
-        perror("chmod checkpoint directory");
-        return -1;
-    }
-
-    log_line("EXEC", "Created job directory: %s", job_dir);
-
-    return 0;
-}
-
-
 /* Find a running job using its job ID. */
 static struct running_job *find_job(int id)
 {
@@ -288,6 +213,8 @@ void exec_init(out_cb on_output, done_cb on_done)
 
     output_callback = on_output;
     done_callback = on_done;
+
+    jobsetup_init();
 
     log_line("EXEC", "Execution engine initialized");
 }
@@ -393,16 +320,6 @@ int exec_start(const struct job_spec *s)
         return -1;
     }
 
-    struct timespec start_time;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &start_time) < 0) {
-        perror("clock_gettime");
-        close(pipefd[0]);
-        close(pipefd[1]);
-        close(log_fd);
-        return -1;
-    }
-
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -418,7 +335,13 @@ int exec_start(const struct job_spec *s)
         close(pipefd[0]);
         close(log_fd);
 
-        child_exec(s, pipefd[1]);
+        /* Set up child: chdir, binary copy, privilege drop, rlimits, output.log redirect */
+        jobsetup_child(s);
+
+        /* Now execute the program via the pipe-redirected stdout/stderr */
+        execvp(s->argv[0], s->argv);
+
+        perror("execvp");
         _exit(127);
     }
 
@@ -442,7 +365,12 @@ int exec_start(const struct job_spec *s)
     job->wait_status = 0;
 
     job->time_limit_s = s->time_s;
-    job->start_time = start_time;
+    job->ram_mb = s->ram_mb;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &job->start_time) < 0) {
+        log_line("EXEC", "Could not read start time for job %d: %s",
+                 s->id, strerror(errno));
+    }
 
     log_line("EXEC", "Started job %d with PID %d", s->id, pid);
 
@@ -450,169 +378,13 @@ int exec_start(const struct job_spec *s)
 }
 
 
-/* Convert a kill reason into readable text. */
-static const char *kill_reason_text(enum kill_reason reason)
-{
-    switch (reason) {
-        case KILL_CANCEL:     return "cancelled";
-        case KILL_PREEMPT:    return "preempted";
-        case KILL_MIGRATE:    return "migration requested";
-        case KILL_TIMEOUT:    return "time limit exceeded";
-        case KILL_OOM:        return "out of memory";
-        case KILL_DISCONNECT: return "scheduler disconnected";
-    }
-
-    return "unknown kill reason";
-}
+/* Build diagnosis using diag.c's build_diagnosis function.
+ * This provides proper spec-compliant reason strings. */
+extern const char *build_diagnosis(int id, int ok, int exit_code, int signal,
+                                   unsigned long peak_kb, int time_s, int ram_mb,
+                                   enum kill_reason kill_reason);
 
 
-/*
- * Apply a resource limit without increasing
- * the inherited hard limit.
- */
-static int apply_limit(int resource,
-                       rlim_t soft_limit,
-                       rlim_t hard_limit,
-                       const char *name)
-{
-    struct rlimit old_limit;
-
-    if (getrlimit(resource, &old_limit) < 0) {
-        fprintf(stderr, "getrlimit %s failed: %s\n",
-                name, strerror(errno));
-        return -1;
-    }
-
-    if (hard_limit > old_limit.rlim_max) {
-        hard_limit = old_limit.rlim_max;
-    }
-
-    if (soft_limit > hard_limit) {
-        soft_limit = hard_limit;
-    }
-
-    struct rlimit new_limit;
-
-    new_limit.rlim_cur = soft_limit;
-    new_limit.rlim_max = hard_limit;
-
-    if (setrlimit(resource, &new_limit) < 0) {
-        fprintf(stderr, "setrlimit %s failed: %s\n",
-                name, strerror(errno));
-        return -1;
-    }
-
-    fprintf(stderr, "Applied %s limit\n", name);
-
-    return 0;
-}
-
-
-/*
- * Apply CPU, memory and process-count limits
- * before executing the requested program.
- */
-static int apply_resource_limits(const struct job_spec *s)
-{
-
-    /* 2. Memory limit (MB converted to bytes). */
-    if (s->ram_mb > 0) {
-
-#ifdef __APPLE__
-        fprintf(stderr,
-                "Warning: RLIMIT_AS memory enforcement "
-                "is unavailable on this macOS implementation\n");
-
-#elif defined(RLIMIT_AS)
-
-        rlim_t memory_limit =
-            (rlim_t)s->ram_mb * 1024 * 1024;
-
-        if (apply_limit(RLIMIT_AS,
-                        memory_limit,
-                        memory_limit,
-                        "memory") < 0) {
-            return -1;
-        }
-
-#else
-        fprintf(stderr,
-                "Warning: RLIMIT_AS is unavailable\n");
-#endif
-    }
-
-    /* 3. Process-count limit. 
-#ifdef RLIMIT_NPROC
-
-    if (apply_limit(RLIMIT_NPROC,
-                    64,
-                    64,
-                    "process count") < 0) {
-        return -1;
-    }
-
-#else
-    fprintf(stderr,
-            "Warning: RLIMIT_NPROC is unavailable\n");
-#endif */
-
-    return 0;
-}
-
-
-/*
- * Execute the requested command inside the child process.
- * Redirect output, set working directory, apply limits,
- * and execute the program.
- */
-static void child_exec(const struct job_spec *s, int pipe_write_fd)
-{
-    /* Redirect stdout and stderr into the output pipe. */
-    if (dup2(pipe_write_fd, STDOUT_FILENO) < 0) {
-        perror("dup2 stdout");
-        _exit(126);
-    }
-
-    if (dup2(pipe_write_fd, STDERR_FILENO) < 0) {
-        perror("dup2 stderr");
-        _exit(126);
-    }
-
-    if (pipe_write_fd != STDOUT_FILENO &&
-        pipe_write_fd != STDERR_FILENO) {
-        close(pipe_write_fd);
-    }
-
-    if (s->binary_path != NULL) {
-        fprintf(stderr,
-                "Binary staging is not implemented yet for job %d\n",
-                s->id);
-        _exit(126);
-    }
-
-    char job_dir[EXEC_PATH_CAP];
-
-    if (get_job_dir(s->id, job_dir, sizeof(job_dir)) < 0) {
-        perror("get job directory");
-        _exit(126);
-    }
-
-    if (chdir(job_dir) < 0) {
-        perror("chdir job directory");
-        _exit(126);
-    }
-
-    /* Apply limits before starting the program. */
-    if (apply_resource_limits(s) < 0) {
-        fprintf(stderr, "Could not apply resource limits\n");
-        _exit(126);
-    }
-
-    execvp(s->argv[0], s->argv);
-
-    perror("execvp");
-    _exit(127);
-}
 
 
 /*
@@ -697,11 +469,13 @@ static void finish_job(struct running_job *job)
 
     int id = job->id;
     int status = job->wait_status;
+    int time_limit_s = job->time_limit_s;
+    int ram_mb = job->ram_mb;
+    enum kill_reason kill_reason = job->kill_reason;
 
     int ok = 0;
     int exit_code = -1;
     int signal_number = 0;
-    const char *reason = "";
 
     if (WIFEXITED(status)) {
         exit_code = WEXITSTATUS(status);
@@ -713,13 +487,10 @@ static void finish_job(struct running_job *job)
         signal_number = WTERMSIG(status);
     }
 
-    if (job->kill_requested) {
-        reason = kill_reason_text(job->kill_reason);
-    } else if (WIFEXITED(status) && exit_code != 0) {
-        reason = "process exited with a non-zero status";
-    } else if (WIFSIGNALED(status)) {
-        reason = "process terminated by a signal";
-    }
+    /* Use diag.c's build_diagnosis for spec-compliant reason strings. */
+    const char *reason = build_diagnosis(id, ok, exit_code, signal_number,
+                                         (unsigned long)job->peak_kb,
+                                         time_limit_s, ram_mb, kill_reason);
 
     log_line("EXEC",
              "Job %d finished: ok=%d exit=%d signal=%d",
@@ -732,6 +503,10 @@ static void finish_job(struct running_job *job)
     if (job->log_fd >= 0) {
         close(job->log_fd);
     }
+
+    /* Clean up job directory */
+    jobsetup_cleanup(id);
+
     unsigned long peak_kb = (unsigned long)job->peak_kb;
 
     memset(job, 0, sizeof(*job));
@@ -851,14 +626,15 @@ static void check_termination_escalation(struct running_job *job)
 /* Called periodically by the worker. */
 void exec_tick(void)
 {
-    /* Check wall-clock time limits. */
+    /* Check wall-clock time limits and memory limits (macOS). */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         if (!jobs[i].active || jobs[i].child_exited) {
             continue;
         }
-        
+
         collect_process_stats(&jobs[i]);
 
+        /* Wall-clock timeout check */
         if (!jobs[i].kill_requested && has_timed_out(&jobs[i])) {
             log_line("EXEC",
                      "Job %d exceeded its %d-second time limit",
@@ -866,7 +642,24 @@ void exec_tick(void)
                      jobs[i].time_limit_s);
 
             exec_kill(jobs[i].id, KILL_TIMEOUT);
+            continue;  /* kill_requested now set, will be handled in next tick */
         }
+
+        /* macOS RSS OOM check - RLIMIT_AS not enforced */
+        #ifdef __APPLE__
+        if (!jobs[i].kill_requested && jobs[i].ram_mb > 0) {
+            uint64_t rss_mb = jobs[i].rss_kb / 1024;
+            if (rss_mb > (uint64_t)jobs[i].ram_mb) {
+                log_line("EXEC",
+                         "Job %d exceeded its %d MB memory limit (RSS: %llu MB)",
+                         jobs[i].id,
+                         jobs[i].ram_mb,
+                         (unsigned long long)rss_mb);
+                exec_kill(jobs[i].id, KILL_OOM);
+                continue;
+            }
+        }
+        #endif
     }
 
     /* Read available output. */
@@ -879,7 +672,7 @@ void exec_tick(void)
     /* Reap completed children first. */
     exec_on_sigchld();
 
-    /* Escalate jobs that have not exited after SIGTERM. */
+    /* Escalate jobs that have not exited after SIGTERM (MIGRATE only). */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         if (jobs[i].active) {
             check_termination_escalation(&jobs[i]);
@@ -898,9 +691,9 @@ void exec_tick(void)
         drain_output(job);
 
         /*
-        * If the main child has exited but the output pipe is
-        * still open, allow up to 500 ms for trailing output.
-        */
+         * If the main child has exited but the output pipe is
+         * still open, allow up to 500 ms for trailing output.
+         */
         if (job->child_exited &&
             !job->output_eof &&
             output_tail_expired(job)) {
@@ -928,7 +721,9 @@ void exec_tick(void)
 }
 
 
-/* Request termination of a particular job. */
+/* Request termination of a particular job.
+ * - CANCEL, PREEMPT, TIMEOUT, OOM, DISCONNECT: SIGKILL to process group
+ * - MIGRATE: SIGTERM to process group, then SIGKILL after 2s grace */
 void exec_kill(int id, enum kill_reason reason)
 {
     struct running_job *job = find_job(id);
@@ -947,47 +742,121 @@ void exec_kill(int id, enum kill_reason reason)
     job->kill_reason = reason;
     job->sigkill_sent = 0;
 
-    /* Record when SIGTERM is sent. */
-    if (clock_gettime(CLOCK_MONOTONIC, &job->term_time) < 0) {
-        log_line("EXEC",
-                 "Could not read clock for job %d: %s",
-                 id, strerror(errno));
+    /* Determine signal strategy based on reason */
+    int immediate_sigkill = 0;
+    switch (reason) {
+        case KILL_CANCEL:
+        case KILL_PREEMPT:
+        case KILL_TIMEOUT:
+        case KILL_OOM:
+        case KILL_DISCONNECT:
+            immediate_sigkill = 1;
+            break;
+        case KILL_MIGRATE:
+            immediate_sigkill = 0;
+            break;
+    }
 
-        /* Without a timestamp, terminate immediately. */
-        if (kill(job->pid, SIGKILL) == 0) {
-            job->sigkill_sent = 1;
-            log_line("EXEC", "Sent SIGKILL to job %d", id);
+    if (immediate_sigkill) {
+        if (kill(-job->pid, SIGKILL) == 0) {
+            log_line("EXEC", "Sent SIGKILL to process group of job %d", id);
+        } else if (errno == ESRCH) {
+            log_line("EXEC", "Job %d process group already gone", id);
         } else {
             log_line("EXEC", "Could not send SIGKILL to job %d: %s",
                      id, strerror(errno));
         }
-
-        return;
-    }
-
-    if (kill(job->pid, SIGTERM) < 0) {
-        if (errno == ESRCH) {
-            log_line("EXEC",
-                    "Job %d already exited; waiting to reap it",
-                    id);
-        } else {
-            log_line("EXEC",
-                    "Could not send SIGTERM to job %d: %s",
-                    id, strerror(errno));
-        }
+        job->sigkill_sent = 1;
     } else {
-        log_line("EXEC", "Sent SIGTERM to job %d", id);
+        /* MIGRATE: SIGTERM with grace period */
+        if (clock_gettime(CLOCK_MONOTONIC, &job->term_time) < 0) {
+            log_line("EXEC",
+                     "Could not read clock for job %d: %s",
+                     id, strerror(errno));
+        }
+        if (kill(-job->pid, SIGTERM) == 0) {
+            log_line("EXEC", "Sent SIGTERM to process group of job %d (migrate)", id);
+        } else if (errno == ESRCH) {
+            log_line("EXEC", "Job %d process group already gone", id);
+        } else {
+            log_line("EXEC", "Could not send SIGTERM to job %d: %s",
+                     id, strerror(errno));
+        }
     }
 }
 
 
-/* Terminate every running job. */
+/* Terminate every running job synchronously (used on scheduler disconnect).
+ * SIGKILL every job's process group, reap, call done_cb, remove job dirs. */
 void exec_kill_all(void)
 {
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         if (jobs[i].active) {
             exec_kill(jobs[i].id, KILL_DISCONNECT);
         }
+    }
+
+    /* Now reap all children synchronously */
+    int reaped_any = 1;
+    int attempts = 0;
+    while (reaped_any && attempts < 30) {  /* max ~3 seconds with 100ms sleeps */
+        reaped_any = 0;
+        for (int i = 0; i < EXEC_MAX_JOBS; i++) {
+            if (!jobs[i].active) continue;
+            if (jobs[i].child_exited) {
+                reaped_any = 1;
+                continue;
+            }
+            int status;
+            pid_t pid = waitpid(jobs[i].pid, &status, WNOHANG);
+            if (pid > 0) {
+                jobs[i].child_exited = 1;
+                jobs[i].wait_status = status;
+                clock_gettime(CLOCK_MONOTONIC, &jobs[i].exit_time);
+                reaped_any = 1;
+            } else if (pid < 0 && errno == ECHILD) {
+                /* Already reaped? Mark as exited. */
+                jobs[i].child_exited = 1;
+                jobs[i].wait_status = 0;
+                reaped_any = 1;
+            }
+        }
+        if (reaped_any) {
+            usleep(100000);  /* 100ms */
+        }
+        attempts++;
+    }
+
+    /* Final pass: drain output and finish each job */
+    for (int i = 0; i < EXEC_MAX_JOBS; i++) {
+        if (!jobs[i].active) continue;
+
+        struct running_job *job = &jobs[i];
+        job->kill_requested = 1;
+        job->kill_reason = KILL_DISCONNECT;
+
+        /* Drain any remaining output */
+        if (job->output_fd >= 0 && !job->output_eof) {
+            drain_output(job);
+        }
+
+        if (job->output_fd >= 0) {
+            close(job->output_fd);
+            job->output_fd = -1;
+        }
+        if (job->log_fd >= 0) {
+            close(job->log_fd);
+            job->log_fd = -1;
+        }
+        job->output_eof = 1;
+
+        if (!job->child_exited) {
+            /* Force status for processes that didn't exit */
+            job->child_exited = 1;
+            job->wait_status = 0;
+        }
+
+        finish_job(job);
     }
 }
 

@@ -1,2 +1,1 @@
-
-EXEC_SRCS := exec.c
+EXEC_SRCS := exec.c diag.c monitor.c drain.c jobsetup.c
