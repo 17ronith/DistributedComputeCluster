@@ -3,6 +3,8 @@
 #include <string.h>
 #include <unistd.h>
 
+volatile void *sink;
+
 int main(void) {
     printf("Starting memory leak simulation...\n");
     fflush(stdout);
@@ -14,9 +16,10 @@ int main(void) {
         char *p = malloc(chunk_mb * 1024 * 1024);
         if (!p) {
             fprintf(stderr, "Malloc failed at %zu MB\n", total_mb);
-            break;
+            return 1;
         }
         memset(p, 0xAA, chunk_mb * 1024 * 1024);
+        sink = p;
         total_mb += chunk_mb;
         printf("Allocated and touched %zu MB RAM\n", total_mb);
         fflush(stdout);

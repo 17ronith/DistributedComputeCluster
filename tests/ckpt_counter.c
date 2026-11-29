@@ -3,87 +3,108 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 
+static volatile sig_atomic_t got_sigterm = 0;
+static const char *ckpt_dir = NULL;
+static int current_step = 0;
+
+static void handle_sigterm(int signo) {
+    (void)signo;
+    got_sigterm = 1;
+}
+
+static void save_checkpoint(int step) {
+    if (ckpt_dir == NULL) return;
+    char state_path[4096];
+    char tmp_path[4096];
+    snprintf(state_path, sizeof(state_path), "%s/state", ckpt_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/state.tmp", ckpt_dir);
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+
+    char buf[64];
+    int len = snprintf(buf, sizeof(buf), "%d\n", step);
+    if (write(fd, buf, (size_t)len) == len) {
+        fsync(fd);
+        close(fd);
+        rename(tmp_path, state_path);
+    } else {
+        close(fd);
+        unlink(tmp_path);
+    }
+}
+
 int main(int argc, char *argv[]) {
-    int steps = 30;
+    int N = 30;
     if (argc > 1) {
-        steps = atoi(argv[1]);
-        if (steps < 0) steps = 0;
-        if (steps > 1000) steps = 1000;
+        N = atoi(argv[1]);
+        if (N < 0) N = 0;
     }
 
-    const char *ckpt_dir = getenv("OSN_CHECKPOINT_DIR");
-    int start = 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigterm;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
 
-    if (ckpt_dir != NULL) {
-        /* Check for existing state file - resume from checkpoint */
+    ckpt_dir = getenv("OSN_CHECKPOINT_DIR");
+    int start_step = 0;
+
+    if (ckpt_dir == NULL) {
+        printf("Running without checkpoints (OSN_CHECKPOINT_DIR unset)\n");
+        fflush(stdout);
+        start_step = 0;
+    } else {
         char state_path[4096];
         snprintf(state_path, sizeof(state_path), "%s/state", ckpt_dir);
 
-        struct stat st;
-        if (stat(state_path, &st) == 0) {
-            FILE *f = fopen(state_path, "r");
-            if (f != NULL) {
-                int k;
-                if (fscanf(f, "%d", &k) == 1) {
-                    start = k;
-                    fclose(f);
-                } else {
-                    fclose(f);
-                    /* Garbage state - start from step 0 */
-                    start = 1;
-                }
-            } else {
-                /* Can't open - start from step 0 */
-                start = 1;
+        FILE *f = fopen(state_path, "r");
+        int resumed = 0;
+        int k = -1;
+        if (f != NULL) {
+            if (fscanf(f, "%d", &k) == 1 && k >= 0) {
+                resumed = 1;
+                start_step = k;
             }
-        } else {
-            /* No state file - start from step 0 */
-            start = 1;
+            fclose(f);
         }
 
-        /* Write initial state if we just started */
-        {
-            char tmp_path[4096];
-            snprintf(tmp_path, sizeof(tmp_path), "%s/state.tmp", ckpt_dir);
-            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) {
-                char buf[32];
-                snprintf(buf, sizeof(buf), "%d", 0);
-                write(fd, buf, strlen(buf));
-                close(fd);
-                /* Rename atomically */
-                rename(tmp_path, state_path);
-            }
+        if (resumed) {
+            printf("Resuming from checkpoint: step %d\n", start_step);
+            fflush(stdout);
+        } else {
+            printf("Starting from step 0\n");
+            fflush(stdout);
+            start_step = 0;
+            save_checkpoint(0);
         }
     }
 
-    /* Run steps */
-    for (int i = start; i <= steps; i++) {
-        printf("step %d/%d\n", i, steps);
+    for (int i = start_step; i <= N; i++) {
+        current_step = i;
+        printf("step %d/%d\n", i, N);
         fflush(stdout);
 
-        /* Write checkpoint state atomically */
-        if (ckpt_dir != NULL) {
-            char state_path[4096];
-            snprintf(state_path, sizeof(state_path), "%s/state", ckpt_dir);
-            char tmp_path[4096];
-            snprintf(tmp_path, sizeof(tmp_path), "%s/state.tmp", ckpt_dir);
-            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) {
-                char buf[32];
-                snprintf(buf, sizeof(buf), "%d", i);
-                if (write(fd, buf, strlen(buf)) > 0) {
-                    close(fd);
-                    rename(tmp_path, state_path);
-                } else {
-                    close(fd);
-                }
-            }
+        save_checkpoint(i);
+
+        if (got_sigterm) {
+            save_checkpoint(i);
+            return 0;
         }
 
-        sleep(1);
+        if (i < N) {
+            /* sleep 1s in small increments to be responsive to SIGTERM */
+            for (int s = 0; s < 10; s++) {
+                if (got_sigterm) {
+                    save_checkpoint(i);
+                    return 0;
+                }
+                usleep(100000);
+            }
+        }
     }
 
     return 0;

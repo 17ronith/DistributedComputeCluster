@@ -24,8 +24,12 @@ TEST_NAMES := chatty sleeper segv fpe exit3 ignore_term infinite_loop leak write
 # Output directory: bin/tests/ relative to project root
 BIN := $(ROOT)/bin
 
-# Default target: build all test programs
-all: $(addprefix $(BIN)/tests/,$(TEST_NAMES))
+# Default target: build all test programs AND exec_driver
+all: $(BIN)/tests $(addprefix $(BIN)/tests/,$(TEST_NAMES)) $(BIN)/exec_driver
+
+# Create bin/tests directory
+$(BIN)/tests:
+	@mkdir -p $(BIN)/tests
 
 # Build rules for each test program
 # When make -C tests: source files are in current dir (tests/)
@@ -78,8 +82,22 @@ $(BIN)/tests/lru_b: $(SRC_PREFIX)lru_b.c $(LIBCOMMON)
 $(BIN)/tests/lru_c: $(SRC_PREFIX)lru_c.c $(LIBCOMMON)
 	$(CC) $(CFLAGS) -o $@ $(SRC_PREFIX)lru_c.c $(LIBCOMMON) $(LDFLAGS)
 
+# Build exec_driver from ../worker/exec_driver.c + EXEC_SRCS from ../worker/exec.mk
+-include ../worker/exec.mk
+
+EXEC_DRIVER_SRCS := $(addprefix ../worker/,$(EXEC_SRCS))
+
+$(BIN)/exec_driver: ../worker/exec_driver.c $(EXEC_DRIVER_SRCS) $(LIBCOMMON)
+	$(CC) $(CFLAGS) -o $@ ../worker/exec_driver.c $(EXEC_DRIVER_SRCS) $(LIBCOMMON) $(LDFLAGS)
+
 # Clean target: remove all built test binaries
 clean:
 	rm -f $(addprefix $(BIN)/tests/,$(TEST_NAMES))
+	rm -f $(BIN)/exec_driver
 
-.PHONY: all clean
+# Test target: run exec_checks.sh and client_checks.sh if they exist
+test:
+	@if [ -f exec_checks.sh ]; then sh exec_checks.sh; else echo "exec_checks.sh not found"; fi
+	@if [ -f client_checks.sh ]; then sh client_checks.sh; else echo "client_checks.sh not found"; fi
+
+.PHONY: all clean test
