@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -14,24 +17,24 @@
 #include <signal.h>
 #include <errno.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
-#include <sys/resource.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <time.h>
-
-#ifdef __APPLE__
-#include <libproc.h>
-#include <mach/mach_time.h>
+#ifdef __linux__
+#include <sys/syscall.h>
 #endif
 
 #include "jobsetup.h"
+#include "monitor.h"
+#include "diag.h"
 
 #define EXEC_MAX_JOBS 128
 #define EXEC_PATH_CAP 4096
 #define OUTPUT_BUFFER_SIZE 4096
-#define TERMINATION_GRACE_SECONDS 2
+#define TERMINATION_GRACE_SECONDS OSN_MIGRATE_GRACE_S
 
 struct running_job {
     int active;
@@ -43,9 +46,10 @@ struct running_job {
 
     struct timespec term_time;
     int sigkill_sent;
+    int group_kill_sent;
 
-    int output_fd;
-    int log_fd;
+    int log_fd;                 /* read end of output.log */
+    off_t output_offset;        /* next byte to forward to the scheduler */
     int output_eof;
 
     int child_exited;
@@ -68,116 +72,18 @@ static void finish_job(struct running_job *job);
 static out_cb output_callback = NULL;
 static done_cb done_callback = NULL;
 
-#ifdef __APPLE__
+/* Sample resource usage through the platform-specific monitor module. */
 static void collect_process_stats(struct running_job *job)
 {
-    struct proc_taskinfo info;
-
-    int result = proc_pidinfo(
-        job->pid,
-        PROC_PIDTASKINFO,
-        0,
-        &info,
-        sizeof(info)
-    );
-
-    if (result != sizeof(info)) {
-        return;
-    }
-
-    job->rss_kb = info.pti_resident_size / 1024;
-
-    if (job->rss_kb > job->peak_kb) {
-        job->peak_kb = job->rss_kb;
-    }
-
-    job->faults = info.pti_faults;
-
-    uint64_t total_ticks =
-    info.pti_total_user + info.pti_total_system;
-
-    mach_timebase_info_data_t timebase;
-
-    if (mach_timebase_info(&timebase) == KERN_SUCCESS &&
-        timebase.denom != 0) {
-
-        job->cpu_ms = (uint64_t)(
-            (long double)total_ticks *
-            timebase.numer /
-            timebase.denom /
-            1000000.0L
-        );
+    struct monitor_sample sample;
+    if (monitor_sample(job->pid, &sample) == 0) {
+        job->rss_kb = sample.rss_kb;
+        if (job->rss_kb > job->peak_kb)
+            job->peak_kb = job->rss_kb;
+        job->faults = sample.faults;
+        job->cpu_ms = sample.cpu_ms;
     }
 }
-#endif
-
-#ifdef __linux__
-static void collect_process_stats(struct running_job *job)
-{
-    char path[64];
-    char line[1024];
-
-    snprintf(path, sizeof(path), "/proc/%d/stat", job->pid);
-
-    FILE *fp = fopen(path, "r");
-    if (fp == NULL) {
-        return;
-    }
-
-    if (fgets(line, sizeof(line), fp) == NULL) {
-        fclose(fp);
-        return;
-    }
-
-    fclose(fp);
-
-    // The process name is inside parentheses and may contain spaces.
-    char *end = strrchr(line, ')');
-    if (end == NULL) {
-        return;
-    }
-
-    char *saveptr;
-    char *token = strtok_r(end + 2, " ", &saveptr);
-
-    unsigned long long minflt = 0;
-    unsigned long long majflt = 0;
-    unsigned long long utime = 0;
-    unsigned long long stime = 0;
-    long long rss_pages = 0;
-
-    for (int field = 3; token != NULL; field++) {
-        switch (field) {
-            case 10: minflt = strtoull(token, NULL, 10); break;
-            case 12: majflt = strtoull(token, NULL, 10); break;
-            case 14: utime = strtoull(token, NULL, 10); break;
-            case 15: stime = strtoull(token, NULL, 10); break;
-            case 24: rss_pages = strtoll(token, NULL, 10); break;
-        }
-
-        token = strtok_r(NULL, " ", &saveptr);
-    }
-
-    long page_size = sysconf(_SC_PAGESIZE);
-    long ticks_per_second = sysconf(_SC_CLK_TCK);
-
-    if (page_size <= 0 || ticks_per_second <= 0) {
-        return;
-    }
-
-    job->rss_kb = rss_pages > 0
-        ? (uint64_t)rss_pages * (uint64_t)page_size / 1024
-        : 0;
-
-    if (job->rss_kb > job->peak_kb) {
-        job->peak_kb = job->rss_kb;
-    }
-
-    job->faults = minflt + majflt;
-
-    job->cpu_ms = (utime + stime) * 1000 / ticks_per_second;
-}
-#endif
 
 
 /* Find a running job using its job ID. */
@@ -216,245 +122,276 @@ void exec_init(out_cb on_output, done_cb on_done)
 
     jobsetup_init();
 
-    log_line("EXEC", "Execution engine initialized");
+    log_line("WORKER", "Execution engine initialized");
 }
 
 
 /*
- * Write all bytes to a file descriptor.
- * write() may write fewer bytes than requested.
+ * The worker's scheduler socket and other internal descriptors must never be
+ * inherited by an untrusted job.  stdout/stderr are already redirected to
+ * the job's output.log when this is called.
  */
-static int write_all(int fd, const char *buf, size_t n)
+static void close_child_fds(void)
 {
-    size_t written = 0;
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, (unsigned int)(STDERR_FILENO + 1),
+                UINT_MAX, 0U) == 0)
+        return;
+#endif
 
-    while (written < n) {
-        ssize_t result = write(fd, buf + written, n - written);
-
-        if (result < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-
-            return -1;
-        }
-
-        if (result == 0) {
-            return -1;
-        }
-
-        written += (size_t)result;
-    }
-
-    return 0;
+    struct rlimit limit;
+    rlim_t max_fd = 65536;
+    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY)
+        max_fd = limit.rlim_cur;
+    if (max_fd > (rlim_t)INT_MAX)
+        max_fd = (rlim_t)INT_MAX;
+    for (int fd = STDERR_FILENO + 1; (rlim_t)fd < max_fd; fd++)
+        (void)close(fd);
 }
 
+static int process_group_exists(pid_t pgid)
+{
+    if (pgid <= 0)
+        return 0;
+    if (kill(-pgid, 0) == 0)
+        return 1;
+    return errno == EPERM;
+}
+
+static int signal_process_group(pid_t pgid, int signal_number)
+{
+    if (pgid <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* Every child establishes pgid == pid before setup or exec. */
+    return kill(-pgid, signal_number);
+}
+
+/* Report failures that happen before a child process exists. */
+static int report_start_failure(int id, const char *message)
+{
+    log_line("WORKER", "Could not start job %d: %s", id, message);
+    jobsetup_cleanup(id);
+    if (done_callback != NULL)
+        done_callback(id, 0, -1, 0, 0, message);
+    return -1;
+}
 
 /* Start a new job. */
 int exec_start(const struct job_spec *s)
 {
-    if (s == NULL || s->argv[0] == NULL) {
-        log_line("EXEC", "Invalid job specification");
+    if (s == NULL || s->id <= 0) {
+        log_line("WORKER", "Invalid job specification (missing or invalid job ID)");
+        errno = EINVAL;
         return -1;
     }
 
     if (find_job(s->id) != NULL) {
-        log_line("EXEC", "Job %d is already running", s->id);
+        log_line("WORKER", "Job %d is already running", s->id);
+        errno = EEXIST;
         return -1;
     }
 
-    if (create_job_dirs(s->id) < 0) {
-        log_line("EXEC", "Could not create directories for job %d", s->id);
-        return -1;
+    if (s->argv[0] == NULL || s->argv[0][0] == '\0' ||
+        s->time_s < 0 || s->ram_mb < 0) {
+        errno = EINVAL;
+        return report_start_failure(s->id, "Invalid job specification");
     }
 
     struct running_job *job = allocate_job();
+    if (job == NULL)
+        return report_start_failure(s->id, "No free execution slots available");
 
-    if (job == NULL) {
-        log_line("EXEC", "No free job slots available");
-        return -1;
+    /* Remove stale state in case a previous worker died before cleanup. */
+    jobsetup_cleanup(s->id);
+    if (create_job_dirs(s->id) < 0) {
+        char reason[OSN_MAX_REASON];
+        snprintf(reason, sizeof(reason), "Could not create job directories: %s", strerror(errno));
+        return report_start_failure(s->id, reason);
     }
 
     char job_dir[EXEC_PATH_CAP];
     char output_path[EXEC_PATH_CAP];
+    if (get_job_dir(s->id, job_dir, sizeof(job_dir)) < 0)
+        return report_start_failure(s->id, "Job directory path is too long");
 
-    if (get_job_dir(s->id, job_dir, sizeof(job_dir)) < 0) {
-        return -1;
+    int n = snprintf(output_path, sizeof(output_path), "%s/output.log", job_dir);
+    if (n < 0 || (size_t)n >= sizeof(output_path))
+        return report_start_failure(s->id, "Output log path is too long");
+
+    /* Create output.log before fork so the parent can tail it while the job runs. */
+    int create_flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    create_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    create_flags |= O_NOFOLLOW;
+#endif
+    int create_fd = open(output_path, create_flags, 0600);
+    if (create_fd < 0) {
+        char reason[OSN_MAX_REASON];
+        snprintf(reason, sizeof(reason), "Could not create output.log: %s", strerror(errno));
+        return report_start_failure(s->id, reason);
+    }
+    if (close(create_fd) < 0) {
+        char reason[OSN_MAX_REASON];
+        snprintf(reason, sizeof(reason), "Could not close output.log: %s", strerror(errno));
+        return report_start_failure(s->id, reason);
     }
 
-    int n = snprintf(output_path, sizeof(output_path),
-                     "%s/output.log", job_dir);
-
-    if (n < 0 || (size_t)n >= sizeof(output_path)) {
-        return -1;
-    }
-
-    /* Open output.log and truncate any previous contents. */
-    int log_fd = open(output_path,
-                      O_WRONLY | O_CREAT | O_TRUNC,
-                      0600);
-
+    int log_flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    log_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    log_flags |= O_NOFOLLOW;
+#endif
+    int log_fd = open(output_path, log_flags);
     if (log_fd < 0) {
-        perror("open output.log");
-        return -1;
-    }
-
-    /* Create pipe for child stdout and stderr. */
-    int pipefd[2];
-
-    if (pipe(pipefd) < 0) {
-        perror("pipe");
-        close(log_fd);
-        return -1;
-    }
-
-    /* Set the parent read end to nonblocking mode. */
-    int flags = fcntl(pipefd[0], F_GETFL);
-
-    if (flags < 0 ||
-        fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK) < 0) {
-        perror("fcntl");
-        close(pipefd[0]);
-        close(pipefd[1]);
-        close(log_fd);
-        return -1;
+        char reason[OSN_MAX_REASON];
+        snprintf(reason, sizeof(reason), "Could not open output.log for reading: %s",
+                 strerror(errno));
+        return report_start_failure(s->id, reason);
     }
 
     pid_t pid = fork();
-
     if (pid < 0) {
-        perror("fork");
-        close(pipefd[0]);
-        close(pipefd[1]);
+        char reason[OSN_MAX_REASON];
+        snprintf(reason, sizeof(reason), "Could not fork job process: %s", strerror(errno));
         close(log_fd);
-        return -1;
+        return report_start_failure(s->id, reason);
     }
 
     if (pid == 0) {
-        /* Child process. */
-        close(pipefd[0]);
         close(log_fd);
 
-        /* Set up child: chdir, binary copy, privilege drop, rlimits, output.log redirect */
-        jobsetup_child(s);
+        if (setpgid(0, 0) < 0) {
+            dprintf(STDERR_FILENO, "setpgid failed: %s\n", strerror(errno));
+            _exit(126);
+        }
 
-        /* Now execute the program via the pipe-redirected stdout/stderr */
-        execvp(s->argv[0], s->argv);
+        /* Follow the required setup order before redirecting job output. */
+        char exec_path[EXEC_PATH_CAP];
+        if (jobsetup_child(s, exec_path, sizeof(exec_path)) < 0) {
+            dprintf(STDERR_FILENO, "job setup failed: %s\n", strerror(errno));
+            _exit(126);
+        }
 
-        perror("execvp");
+        /* stdout/stderr go directly to the per-job file; the parent tails it. */
+        int output_file_flags = O_WRONLY | O_APPEND;
+#ifdef O_CLOEXEC
+        output_file_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+        output_file_flags |= O_NOFOLLOW;
+#endif
+        int output_file_fd = open(OSN_OUTPUT_FILE, output_file_flags);
+        if (output_file_fd < 0) {
+            dprintf(STDERR_FILENO, "opening %s failed: %s\n",
+                    OSN_OUTPUT_FILE, strerror(errno));
+            _exit(126);
+        }
+        struct stat output_st;
+        if (fstat(output_file_fd, &output_st) < 0) {
+            int saved_errno = errno;
+            close(output_file_fd);
+            errno = saved_errno;
+            dprintf(STDERR_FILENO, "Could not inspect %s: %s\n",
+                    OSN_OUTPUT_FILE, strerror(errno));
+            _exit(126);
+        }
+        if (!S_ISREG(output_st.st_mode)) {
+            close(output_file_fd);
+            errno = EINVAL;
+            dprintf(STDERR_FILENO, "%s is not a regular file\n", OSN_OUTPUT_FILE);
+            _exit(126);
+        }
+        if (dup2(output_file_fd, STDOUT_FILENO) < 0 ||
+            dup2(output_file_fd, STDERR_FILENO) < 0) {
+            dprintf(STDERR_FILENO, "output redirection failed: %s\n", strerror(errno));
+            _exit(126);
+        }
+        if (output_file_fd > STDERR_FILENO)
+            close(output_file_fd);
+
+        /* Jobs are batch workloads; they must not consume the worker's stdin. */
+        int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd < 0) {
+            dprintf(STDERR_FILENO, "opening /dev/null failed: %s\n", strerror(errno));
+            _exit(126);
+        }
+        if (null_fd != STDIN_FILENO) {
+            if (dup2(null_fd, STDIN_FILENO) < 0) {
+                dprintf(STDERR_FILENO, "stdin redirection failed: %s\n", strerror(errno));
+                _exit(126);
+            }
+            close(null_fd);
+        }
+
+        /* Do not leak the scheduler socket, transfer files, or worker pipes. */
+        close_child_fds();
+
+        char *child_argv[EXEC_MAX_ARGS];
+        int ai;
+        for (ai = 0; ai < EXEC_MAX_ARGS - 1 && s->argv[ai] != NULL; ai++)
+            child_argv[ai] = s->argv[ai];
+        child_argv[ai] = NULL;
+        child_argv[0] = exec_path;
+        execvp(exec_path, child_argv);
+        dprintf(STDERR_FILENO, "execvp %s failed: %s\n", exec_path, strerror(errno));
         _exit(127);
     }
 
-    /* Parent does not write into the pipe. */
-    close(pipefd[1]);
+    /* Set the process group from both sides to avoid the fork/exec race. */
+    if (setpgid(pid, pid) < 0 && errno != EACCES && errno != ESRCH)
+        log_line("WORKER", "setpgid for job %d failed: %s", s->id, strerror(errno));
 
     memset(job, 0, sizeof(*job));
-
     job->active = 1;
     job->id = s->id;
     job->pid = pid;
-
     job->kill_requested = 0;
-    job->kill_reason = KILL_CANCEL;
-
-    job->output_fd = pipefd[0];
+    job->kill_reason = KILL_DISCONNECT; /* sentinel; ignored unless kill_requested */
+    job->sigkill_sent = 0;
+    job->group_kill_sent = 0;
     job->log_fd = log_fd;
-    job->output_eof = 0;
-
-    job->child_exited = 0;
-    job->wait_status = 0;
-
+    job->output_offset = 0;
     job->time_limit_s = s->time_s;
     job->ram_mb = s->ram_mb;
+    if (clock_gettime(CLOCK_MONOTONIC, &job->start_time) < 0)
+        log_line("WORKER", "Could not read start time for job %d: %s", s->id, strerror(errno));
 
-    if (clock_gettime(CLOCK_MONOTONIC, &job->start_time) < 0) {
-        log_line("EXEC", "Could not read start time for job %d: %s",
-                 s->id, strerror(errno));
-    }
-
-    log_line("EXEC", "Started job %d with PID %d", s->id, pid);
-
+    log_line("WORKER", "Started job %d with PID %d", s->id, pid);
     return 0;
 }
 
 
-/* Build diagnosis using diag.c's build_diagnosis function.
- * This provides proper spec-compliant reason strings. */
-extern const char *build_diagnosis(int id, int ok, int exit_code, int signal,
-                                   unsigned long peak_kb, int time_s, int ram_mb,
-                                   enum kill_reason kill_reason);
-
-
-
-
-/*
- * Read available output from the pipe.
- * Save bytes to output.log and invoke the callback.
- */
+/* Forward only the newly appended bytes from output.log. */
 static void drain_output(struct running_job *job)
 {
-    if (job == NULL || job->output_fd < 0 || job->output_eof) {
+    if (job == NULL || job->log_fd < 0 || job->output_eof)
         return;
-    }
 
     char buffer[OUTPUT_BUFFER_SIZE];
-
-    while (1) {
-        ssize_t n = read(job->output_fd, buffer, sizeof(buffer));
-
+    for (;;) {
+        ssize_t n = pread(job->log_fd, buffer, sizeof(buffer), job->output_offset);
         if (n > 0) {
-            if (job->log_fd >= 0) {
-                if (write_all(job->log_fd, buffer, (size_t)n) < 0) {
-                    log_line("EXEC", "Could not write job %d output.log: %s",
-                             job->id, strerror(errno));
-
-                    close(job->log_fd);
-                    job->log_fd = -1;
-                }
-            }
-
-            if (output_callback != NULL) {
+            if (output_callback != NULL)
                 output_callback(job->id, buffer, (size_t)n);
-            }
-
+            job->output_offset += (off_t)n;
             continue;
         }
-
-        if (n == 0) {
-            job->output_eof = 1;
-
-            close(job->output_fd);
-            job->output_fd = -1;
-
-            if (job->log_fd >= 0) {
-                close(job->log_fd);
-                job->log_fd = -1;
-            }
-
-            break;
-        }
-
-        if (errno == EINTR) {
+        if (n == 0)
+            break; /* More bytes may be appended before the job exits. */
+        if (errno == EINTR)
             continue;
-        }
 
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;
-        }
-
-        log_line("EXEC", "Read error for job %d: %s",
+        log_line("WORKER", "Could not read output.log for job %d: %s",
                  job->id, strerror(errno));
-
+        close(job->log_fd);
+        job->log_fd = -1;
         job->output_eof = 1;
-
-        close(job->output_fd);
-        job->output_fd = -1;
-
-        if (job->log_fd >= 0) {
-            close(job->log_fd);
-            job->log_fd = -1;
-        }
-
         break;
     }
 }
@@ -487,33 +424,37 @@ static void finish_job(struct running_job *job)
         signal_number = WTERMSIG(status);
     }
 
-    /* Use diag.c's build_diagnosis for spec-compliant reason strings. */
+    /*
+     * Pass an explicit has_kill_reason flag: KILL_CANCEL is enum value zero,
+     * so the enum value itself cannot double as a "not supplied" sentinel.
+     */
     const char *reason = build_diagnosis(id, ok, exit_code, signal_number,
                                          (unsigned long)job->peak_kb,
-                                         time_limit_s, ram_mb, kill_reason);
+                                         time_limit_s, ram_mb,
+                                         job->kill_requested, kill_reason,
+                                         job->cpu_ms);
 
-    log_line("EXEC",
-             "Job %d finished: ok=%d exit=%d signal=%d",
-             id, ok, exit_code, signal_number);
+    log_line("WORKER",
+             "Job %d finished: ok=%d exit=%d signal=%d peak=%llu KB cpu=%llu ms diagnosis=\"%s\"",
+             id, ok, exit_code, signal_number,
+             (unsigned long long)job->peak_kb,
+             (unsigned long long)job->cpu_ms,
+             reason != NULL ? reason : "");
 
-    if (job->output_fd >= 0) {
-        close(job->output_fd);
-    }
-
-    if (job->log_fd >= 0) {
+    if (job->log_fd >= 0)
         close(job->log_fd);
-    }
-
-    /* Clean up job directory */
-    jobsetup_cleanup(id);
 
     unsigned long peak_kb = (unsigned long)job->peak_kb;
 
+    /* Release the slot before notifying the scheduler, but keep files alive
+       until the final completion callback has been delivered. */
     memset(job, 0, sizeof(*job));
 
-    if (done_callback != NULL) {
+    if (done_callback != NULL)
         done_callback(id, ok, exit_code, signal_number, peak_kb, reason);
-    }
+
+    /* All output has already been forwarded and the completion was reported. */
+    jobsetup_cleanup(id);
 }
 
 
@@ -535,7 +476,7 @@ void exec_on_sigchld(void)
     }
 
     if (pid < 0 && errno != ECHILD && errno != EINTR) {
-        log_line("EXEC", "waitpid error: %s", strerror(errno));
+        log_line("WORKER", "waitpid error: %s", strerror(errno));
     }
 }
 
@@ -543,7 +484,8 @@ static int output_tail_expired(struct running_job *job)
 {
     struct timespec now;
 
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return 0;
 
     long elapsed_ms =
         (now.tv_sec - job->exit_time.tv_sec) * 1000L +
@@ -561,7 +503,7 @@ static int has_timed_out(const struct running_job *job)
     struct timespec now;
 
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
-        log_line("EXEC", "Could not read monotonic clock: %s",
+        log_line("WORKER", "Could not read monotonic clock: %s",
                  strerror(errno));
         return 0;
     }
@@ -576,21 +518,22 @@ static int has_timed_out(const struct running_job *job)
     return elapsed_seconds >= job->time_limit_s;
 }
 
-/* Send SIGKILL if the job ignores SIGTERM for too long. */
+/* Send SIGKILL if a migrating job ignores SIGTERM for the configured grace. */
 static void check_termination_escalation(struct running_job *job)
 {
-    if (job == NULL ||
-        !job->active ||
-        !job->kill_requested ||
-        job->child_exited ||
-        job->sigkill_sent) {
+    if (job == NULL || !job->active || !job->kill_requested ||
+        job->kill_reason != KILL_MIGRATE || job->sigkill_sent)
+        return;
+
+    /* The leader may have exited while descendants remain in its process group. */
+    if (job->child_exited && !process_group_exists(job->pid)) {
+        job->sigkill_sent = 1;
         return;
     }
 
     struct timespec now;
-
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
-        log_line("EXEC",
+        log_line("WORKER",
                  "Could not check termination deadline for job %d: %s",
                  job->id, strerror(errno));
         return;
@@ -598,27 +541,21 @@ static void check_termination_escalation(struct running_job *job)
 
     time_t elapsed_seconds = now.tv_sec - job->term_time.tv_sec;
     long elapsed_nanoseconds = now.tv_nsec - job->term_time.tv_nsec;
-
-    if (elapsed_nanoseconds < 0) {
+    if (elapsed_nanoseconds < 0)
         elapsed_seconds--;
-    }
-
-    if (elapsed_seconds < TERMINATION_GRACE_SECONDS) {
+    if (elapsed_seconds < TERMINATION_GRACE_SECONDS)
         return;
-    }
 
-    if (kill(job->pid, SIGKILL) == 0) {
+    if (signal_process_group(job->pid, SIGKILL) == 0) {
         job->sigkill_sent = 1;
-
-        log_line("EXEC",
-                 "Grace period expired; sent SIGKILL to job %d",
-                 job->id);
+        job->group_kill_sent = 1;
+        log_line("WORKER", "Migration grace expired; sent SIGKILL to job %d", job->id);
     } else if (errno == ESRCH) {
-        /* Process is already gone. Let waitpid collect its status. */
         job->sigkill_sent = 1;
+        log_line("WORKER", "Job %d process group exited during migration grace", job->id);
     } else {
-        log_line("EXEC",
-                 "Could not send SIGKILL to job %d: %s",
+        /* Keep retrying on the next tick instead of falsely marking it killed. */
+        log_line("WORKER", "Could not send migration SIGKILL to job %d: %s",
                  job->id, strerror(errno));
     }
 }
@@ -636,7 +573,7 @@ void exec_tick(void)
 
         /* Wall-clock timeout check */
         if (!jobs[i].kill_requested && has_timed_out(&jobs[i])) {
-            log_line("EXEC",
+            log_line("WORKER",
                      "Job %d exceeded its %d-second time limit",
                      jobs[i].id,
                      jobs[i].time_limit_s);
@@ -648,13 +585,13 @@ void exec_tick(void)
         /* macOS RSS OOM check - RLIMIT_AS not enforced */
         #ifdef __APPLE__
         if (!jobs[i].kill_requested && jobs[i].ram_mb > 0) {
-            uint64_t rss_mb = jobs[i].rss_kb / 1024;
-            if (rss_mb > (uint64_t)jobs[i].ram_mb) {
-                log_line("EXEC",
+            uint64_t ram_limit_kb = (uint64_t)jobs[i].ram_mb * 1024U;
+            if (jobs[i].rss_kb > ram_limit_kb) {
+                log_line("WORKER",
                          "Job %d exceeded its %d MB memory limit (RSS: %llu MB)",
                          jobs[i].id,
                          jobs[i].ram_mb,
-                         (unsigned long long)rss_mb);
+                         (unsigned long long)(jobs[i].rss_kb / 1024U));
                 exec_kill(jobs[i].id, KILL_OOM);
                 continue;
             }
@@ -679,45 +616,71 @@ void exec_tick(void)
         }
     }
 
-    /* Drain remaining output before reporting completion. */
+    /* Drain remaining output and do not report completion while descendants live. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
         struct running_job *job = &jobs[i];
 
-        if (!job->active) {
+        if (!job->active || !job->child_exited)
             continue;
-        }
 
-        /* Always collect whatever output is currently available. */
         drain_output(job);
 
         /*
-         * If the main child has exited but the output pipe is
-         * still open, allow up to 500 ms for trailing output.
+         * The direct child has exited. Allow 500 ms for trailing output.  A
+         * MIGRATE request is special: descendants get the full two-second
+         * SIGTERM grace even if they keep the output pipe open.
          */
-        if (job->child_exited &&
-            !job->output_eof &&
-            output_tail_expired(job)) {
-
-            /* Final drain before closing the pipe. */
-            drain_output(job);
-
-            if (job->output_fd >= 0) {
-                close(job->output_fd);
-                job->output_fd = -1;
+        if (!job->output_eof && output_tail_expired(job)) {
+            if (job->kill_requested && job->kill_reason == KILL_MIGRATE &&
+                !job->sigkill_sent && process_group_exists(job->pid)) {
+                continue;
             }
 
+            if (process_group_exists(job->pid) && !job->group_kill_sent) {
+                if (signal_process_group(job->pid, SIGKILL) == 0 || errno == ESRCH) {
+                    job->group_kill_sent = 1;
+                    log_line("WORKER", "Stopped remaining descendants of job %d", job->id);
+                } else {
+                    log_line("WORKER", "Could not stop descendants of job %d: %s",
+                             job->id, strerror(errno));
+                }
+            }
+
+            /* Final read after the group has been signalled. */
+            drain_output(job);
+            if (process_group_exists(job->pid))
+                continue;
+
+            job->output_eof = 1;
             if (job->log_fd >= 0) {
                 close(job->log_fd);
                 job->log_fd = -1;
             }
-
-            job->output_eof = 1;
         }
 
-        if (job->child_exited && job->output_eof) {
+        if (job->output_eof) {
+            if (process_group_exists(job->pid)) {
+                /* A migrating job's group is allowed to live until SIGKILL. */
+                if (job->kill_requested && job->kill_reason == KILL_MIGRATE &&
+                    !job->sigkill_sent)
+                    continue;
+
+                if (!job->group_kill_sent) {
+                    if (signal_process_group(job->pid, SIGKILL) == 0 || errno == ESRCH) {
+                        job->group_kill_sent = 1;
+                        log_line("WORKER", "Killed remaining process group for job %d", job->id);
+                    } else {
+                        log_line("WORKER", "Could not kill remaining process group for job %d: %s",
+                                 job->id, strerror(errno));
+                    }
+                }
+                if (process_group_exists(job->pid))
+                    continue;
+            }
             finish_job(job);
         }
     }
+
 }
 
 
@@ -729,136 +692,161 @@ void exec_kill(int id, enum kill_reason reason)
     struct running_job *job = find_job(id);
 
     if (job == NULL) {
-        log_line("EXEC", "Cannot kill job %d: not running", id);
+        log_line("WORKER", "Cannot kill job %d: not running", id);
         return;
     }
 
-    /* Do not overwrite the original termination reason. */
-    if (job->kill_requested) {
+    /* Preserve the first scheduler-requested termination reason. */
+    if (job->kill_requested)
         return;
-    }
 
     job->kill_requested = 1;
     job->kill_reason = reason;
     job->sigkill_sent = 0;
+    job->group_kill_sent = 0;
 
-    /* Determine signal strategy based on reason */
-    int immediate_sigkill = 0;
     switch (reason) {
-        case KILL_CANCEL:
-        case KILL_PREEMPT:
-        case KILL_TIMEOUT:
-        case KILL_OOM:
-        case KILL_DISCONNECT:
-            immediate_sigkill = 1;
-            break;
-        case KILL_MIGRATE:
-            immediate_sigkill = 0;
-            break;
-    }
+    case KILL_CANCEL:
+    case KILL_PREEMPT:
+    case KILL_TIMEOUT:
+    case KILL_OOM:
+    case KILL_DISCONNECT:
+        if (signal_process_group(job->pid, SIGKILL) == 0) {
+            job->sigkill_sent = 1;
+            job->group_kill_sent = 1;
+            log_line("WORKER", "Sent SIGKILL to process group of job %d", id);
+        } else if (errno == ESRCH) {
+            job->sigkill_sent = 1;
+            job->group_kill_sent = 1;
+            log_line("WORKER", "Job %d process group already gone", id);
+        } else {
+            log_line("WORKER", "Could not send SIGKILL to job %d: %s",
+                     id, strerror(errno));
+        }
+        break;
 
-    if (immediate_sigkill) {
-        if (kill(-job->pid, SIGKILL) == 0) {
-            log_line("EXEC", "Sent SIGKILL to process group of job %d", id);
-        } else if (errno == ESRCH) {
-            log_line("EXEC", "Job %d process group already gone", id);
-        } else {
-            log_line("EXEC", "Could not send SIGKILL to job %d: %s",
-                     id, strerror(errno));
-        }
-        job->sigkill_sent = 1;
-    } else {
-        /* MIGRATE: SIGTERM with grace period */
+    case KILL_MIGRATE:
         if (clock_gettime(CLOCK_MONOTONIC, &job->term_time) < 0) {
-            log_line("EXEC",
-                     "Could not read clock for job %d: %s",
+            /* A zero timestamp makes the next tick escalate immediately. */
+            job->term_time.tv_sec = 0;
+            job->term_time.tv_nsec = 0;
+            log_line("WORKER", "Could not read clock for job %d: %s",
                      id, strerror(errno));
         }
-        if (kill(-job->pid, SIGTERM) == 0) {
-            log_line("EXEC", "Sent SIGTERM to process group of job %d (migrate)", id);
+        if (signal_process_group(job->pid, SIGTERM) == 0) {
+            log_line("WORKER", "Sent SIGTERM to process group of job %d (migrate)", id);
         } else if (errno == ESRCH) {
-            log_line("EXEC", "Job %d process group already gone", id);
+            job->sigkill_sent = 1;
+            job->group_kill_sent = 1;
+            log_line("WORKER", "Job %d process group already gone", id);
         } else {
-            log_line("EXEC", "Could not send SIGTERM to job %d: %s",
+            log_line("WORKER", "Could not send SIGTERM to job %d: %s",
                      id, strerror(errno));
         }
+        break;
+
+    default:
+        /* Unknown reasons are treated conservatively as immediate cancellation. */
+        job->kill_reason = KILL_CANCEL;
+        if (signal_process_group(job->pid, SIGKILL) == 0 || errno == ESRCH) {
+            job->sigkill_sent = 1;
+            job->group_kill_sent = 1;
+        }
+        break;
     }
 }
+
 
 
 /* Terminate every running job synchronously (used on scheduler disconnect).
  * SIGKILL every job's process group, reap, call done_cb, remove job dirs. */
 void exec_kill_all(void)
 {
+    /* Disconnect overrides an earlier migrate/cancel while the worker exits. */
     for (int i = 0; i < EXEC_MAX_JOBS; i++) {
-        if (jobs[i].active) {
-            exec_kill(jobs[i].id, KILL_DISCONNECT);
-        }
-    }
-
-    /* Now reap all children synchronously */
-    int reaped_any = 1;
-    int attempts = 0;
-    while (reaped_any && attempts < 30) {  /* max ~3 seconds with 100ms sleeps */
-        reaped_any = 0;
-        for (int i = 0; i < EXEC_MAX_JOBS; i++) {
-            if (!jobs[i].active) continue;
-            if (jobs[i].child_exited) {
-                reaped_any = 1;
-                continue;
-            }
-            int status;
-            pid_t pid = waitpid(jobs[i].pid, &status, WNOHANG);
-            if (pid > 0) {
-                jobs[i].child_exited = 1;
-                jobs[i].wait_status = status;
-                clock_gettime(CLOCK_MONOTONIC, &jobs[i].exit_time);
-                reaped_any = 1;
-            } else if (pid < 0 && errno == ECHILD) {
-                /* Already reaped? Mark as exited. */
-                jobs[i].child_exited = 1;
-                jobs[i].wait_status = 0;
-                reaped_any = 1;
-            }
-        }
-        if (reaped_any) {
-            usleep(100000);  /* 100ms */
-        }
-        attempts++;
-    }
-
-    /* Final pass: drain output and finish each job */
-    for (int i = 0; i < EXEC_MAX_JOBS; i++) {
-        if (!jobs[i].active) continue;
-
         struct running_job *job = &jobs[i];
+        if (!job->active)
+            continue;
         job->kill_requested = 1;
         job->kill_reason = KILL_DISCONNECT;
+        if (signal_process_group(job->pid, SIGKILL) == 0 || errno == ESRCH) {
+            job->sigkill_sent = 1;
+            job->group_kill_sent = 1;
+        } else {
+            log_line("WORKER", "Could not kill job %d during disconnect: %s",
+                     job->id, strerror(errno));
+        }
+    }
 
-        /* Drain any remaining output */
-        if (job->output_fd >= 0 && !job->output_eof) {
+    /* Give direct children and their process groups up to three seconds to exit. */
+    const struct timespec pause = { .tv_sec = 0, .tv_nsec = 100000000L };
+    for (int attempt = 0; attempt < 30; attempt++) {
+        int remaining = 0;
+        for (int i = 0; i < EXEC_MAX_JOBS; i++) {
+            struct running_job *job = &jobs[i];
+            if (!job->active)
+                continue;
+
+            if (!job->child_exited) {
+                int status = 0;
+                pid_t r = waitpid(job->pid, &status, WNOHANG);
+                if (r == job->pid) {
+                    job->child_exited = 1;
+                    job->wait_status = status;
+                    (void)clock_gettime(CLOCK_MONOTONIC, &job->exit_time);
+                } else if (r < 0 && errno == ECHILD) {
+                    job->child_exited = 1;
+                    job->wait_status = 0;
+                    (void)clock_gettime(CLOCK_MONOTONIC, &job->exit_time);
+                }
+            }
+
+            if (!job->child_exited || process_group_exists(job->pid))
+                remaining++;
+        }
+        if (remaining == 0)
+            break;
+        (void)nanosleep(&pause, NULL);
+    }
+
+    /* Last-resort signal, final output drain, and completion reporting. */
+    for (int i = 0; i < EXEC_MAX_JOBS; i++) {
+        struct running_job *job = &jobs[i];
+        if (!job->active)
+            continue;
+
+        (void)signal_process_group(job->pid, SIGKILL);
+
+        /* SIGKILL is asynchronous. Give descendants a short window to exit
+           before draining the final bytes and removing their working tree. */
+        for (int attempt = 0; attempt < 10 && process_group_exists(job->pid); attempt++)
+            (void)nanosleep(&pause, NULL);
+
+        if (!job->child_exited) {
+            int status = 0;
+            pid_t r;
+            do {
+                r = waitpid(job->pid, &status, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r == job->pid)
+                job->wait_status = status;
+            else
+                job->wait_status = 0;
+            job->child_exited = 1;
+            (void)clock_gettime(CLOCK_MONOTONIC, &job->exit_time);
+        }
+
+        if (job->log_fd >= 0)
             drain_output(job);
-        }
-
-        if (job->output_fd >= 0) {
-            close(job->output_fd);
-            job->output_fd = -1;
-        }
         if (job->log_fd >= 0) {
             close(job->log_fd);
             job->log_fd = -1;
         }
         job->output_eof = 1;
-
-        if (!job->child_exited) {
-            /* Force status for processes that didn't exit */
-            job->child_exited = 1;
-            job->wait_status = 0;
-        }
-
         finish_job(job);
     }
 }
+
 
 
 /* Return the number of jobs not yet fully completed. */

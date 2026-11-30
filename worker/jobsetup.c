@@ -1,313 +1,496 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
-
-#ifdef __linux__
-#define _GNU_SOURCE
 #endif
 
 #include "jobsetup.h"
 #include "../common/log.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <grp.h>
+#include <limits.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/resource.h>
-#include <fcntl.h>
-#include <ftw.h>
-#include <pwd.h>
-#include <grp.h>
-#include <signal.h>
+#include <unistd.h>
+
+static uid_t chown_job_uid;
+static gid_t chown_job_gid;
 
 int get_job_dir(int id, char *buf, size_t cap)
 {
-    int n = snprintf(buf, cap, "/tmp/osn_job_%d", id);
+    if (id <= 0 || buf == NULL || cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int n = snprintf(buf, cap, OSN_JOB_DIR_FMT, id);
     if (n < 0 || (size_t)n >= cap) {
+        errno = ENAMETOOLONG;
         return -1;
     }
     return 0;
 }
 
-static int remove_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf)
+/*
+ * exec_start() removes stale state first, so EEXIST is an error.  This avoids
+ * accepting a path planted by another process (in particular, a symlink).
+ */
+int create_job_dirs(int id)
 {
-    (void)sb;
-    (void)ftwbuf;
-    if (typeflag == FTW_DP || typeflag == FTW_D) {
-        return rmdir(fpath);
+    char job_dir[JOBSETUP_PATH_CAP];
+    char checkpoint_dir[JOBSETUP_PATH_CAP];
+    struct stat st;
+    int n;
+
+    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0)
+        return -1;
+
+    n = snprintf(checkpoint_dir, sizeof(checkpoint_dir), "%s/%s",
+                 job_dir, OSN_CHECKPOINT_SUBDIR);
+    if (n < 0 || (size_t)n >= sizeof(checkpoint_dir)) {
+        errno = ENAMETOOLONG;
+        return -1;
     }
-    return unlink(fpath);
+
+    if (mkdir(job_dir, 0700) < 0) {
+        log_line("WORKER", "mkdir %s failed: %s", job_dir, strerror(errno));
+        return -1;
+    }
+    if (lstat(job_dir, &st) < 0) {
+        log_line("WORKER", "lstat %s failed: %s", job_dir, strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) || st.st_uid != geteuid()) {
+        errno = EACCES;
+        log_line("WORKER", "New job path failed ownership/type checks: %s", job_dir);
+        return -1;
+    }
+    if (chmod(job_dir, 0700) < 0) {
+        log_line("WORKER", "chmod %s failed: %s", job_dir, strerror(errno));
+        return -1;
+    }
+
+    if (mkdir(checkpoint_dir, 0700) < 0) {
+        log_line("WORKER", "mkdir %s failed: %s", checkpoint_dir, strerror(errno));
+        return -1;
+    }
+    if (lstat(checkpoint_dir, &st) < 0) {
+        log_line("WORKER", "lstat %s failed: %s", checkpoint_dir, strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) || st.st_uid != geteuid()) {
+        errno = EACCES;
+        log_line("WORKER", "New checkpoint path failed ownership/type checks: %s",
+                 checkpoint_dir);
+        return -1;
+    }
+    if (chmod(checkpoint_dir, 0700) < 0) {
+        log_line("WORKER", "chmod %s failed: %s", checkpoint_dir, strerror(errno));
+        return -1;
+    }
+
+    log_line("WORKER", "Created private job directory: %s", job_dir);
+    return 0;
 }
 
-static uid_t target_uid = 0;
-static gid_t target_gid = 0;
-
-static int chown_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf)
+/* Copy an already-open regular source file into the current job directory. */
+static int copy_fd_into_job(int source_fd, const char *destination_name)
 {
-    (void)sb;
-    (void)typeflag;
-    (void)ftwbuf;
-    return lchown(fpath, target_uid, target_gid);
+    int out = -1;
+    int rc = -1;
+    int saved_errno = 0;
+    char buffer[16384];
+
+    int target_flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    target_flags |= O_CLOEXEC;
+#endif
+    out = open(destination_name, target_flags, 0700);
+    if (out < 0)
+        return -1;
+
+    for (;;) {
+        ssize_t nr = read(source_fd, buffer, sizeof(buffer));
+        if (nr == 0)
+            break;
+        if (nr < 0) {
+            if (errno == EINTR)
+                continue;
+            saved_errno = errno;
+            goto done;
+        }
+
+        size_t offset = 0;
+        while (offset < (size_t)nr) {
+            ssize_t nw = write(out, buffer + offset, (size_t)nr - offset);
+            if (nw < 0 && errno == EINTR)
+                continue;
+            if (nw <= 0) {
+                saved_errno = (nw == 0) ? EIO : errno;
+                goto done;
+            }
+            offset += (size_t)nw;
+        }
+    }
+
+    if (fchmod(out, 0755) < 0) {
+        saved_errno = errno;
+        goto done;
+    }
+    rc = 0;
+
+done:
+    if (close(out) < 0 && rc == 0) {
+        rc = -1;
+        saved_errno = errno;
+    }
+    if (rc < 0) {
+        if (saved_errno == 0)
+            saved_errno = EIO;
+        (void)unlink(destination_name);
+        errno = saved_errno;
+    }
+    return rc;
 }
 
-static int chown_tree(const char *path, uid_t u, gid_t g)
+static int chown_job_entry(const char *path, const struct stat *st,
+                           int type, struct FTW *ftw)
 {
-    target_uid = u;
-    target_gid = g;
-    return nftw(path, chown_cb, 16, FTW_DEPTH | FTW_PHYS);
+    (void)st;
+    (void)type;
+    (void)ftw;
+    /* lchown() changes a symlink itself instead of following its target. */
+    return lchown(path, chown_job_uid, chown_job_gid);
+}
+
+static int chown_job_tree(const char *job_dir, uid_t uid, gid_t gid)
+{
+    chown_job_uid = uid;
+    chown_job_gid = gid;
+    return nftw(job_dir, chown_job_entry, 16, FTW_PHYS | FTW_DEPTH);
+}
+
+static int set_job_limits(const struct job_spec *s)
+{
+    struct rlimit rl;
+
+    if (s->ram_mb < 0 || s->time_s < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    /* CPU time limit (in seconds). */
+    if (s->time_s > 0) {
+        /*
+         * The soft limit delivers SIGXCPU, which diag.c reports as a timeout.
+         * Keep the hard limit one CPU-second higher so the worker's own
+         * wall-clock timeout check can record KILL_TIMEOUT if a job catches
+         * or ignores SIGXCPU before the kernel's hard limit is reached.
+         */
+        rl.rlim_cur = (rlim_t)s->time_s;
+        rl.rlim_max = rl.rlim_cur;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < (rlim_t)-1)
+            rl.rlim_max++;
+        if (setrlimit(RLIMIT_CPU, &rl) < 0) {
+            log_line("WORKER", "RLIMIT_CPU for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+    }
+
+    /* RLIMIT_AS is enforced on Linux; macOS uses RSS monitoring instead. */
+#ifdef __linux__
+    if (s->ram_mb > 0) {
+        const rlim_t bytes_per_mb = (rlim_t)1024 * 1024;
+        if ((rlim_t)s->ram_mb > (rlim_t)-1 / bytes_per_mb) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        rl.rlim_cur = (rlim_t)s->ram_mb * bytes_per_mb;
+        rl.rlim_max = rl.rlim_cur;
+        if (setrlimit(RLIMIT_AS, &rl) < 0) {
+            log_line("WORKER", "RLIMIT_AS for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+    }
+#endif
+
+#ifdef RLIMIT_NPROC
+    rl.rlim_cur = (rlim_t)OSN_NPROC_LIMIT;
+    rl.rlim_max = rl.rlim_cur;
+    if (setrlimit(RLIMIT_NPROC, &rl) < 0) {
+        log_line("WORKER", "RLIMIT_NPROC for job %d failed: %s",
+                 s->id, strerror(errno));
+        return -1;
+    }
+#endif
+
+#ifdef RLIMIT_CORE
+    rl.rlim_cur = 0;
+    rl.rlim_max = 0;
+    if (setrlimit(RLIMIT_CORE, &rl) < 0) {
+        log_line("WORKER", "RLIMIT_CORE for job %d failed: %s",
+                 s->id, strerror(errno));
+        return -1;
+    }
+#endif
+
+    return 0;
+}
+
+int jobsetup_child(const struct job_spec *s, char *exec_path, size_t exec_path_cap)
+{
+    char job_dir[JOBSETUP_PATH_CAP];
+    char checkpoint_dir[JOBSETUP_PATH_CAP];
+    char binary_name[NAME_MAX + 1];
+    struct stat source_st;
+    struct passwd *nobody = NULL;
+    uid_t nobody_uid = (uid_t)-1;
+    gid_t nobody_gid = (gid_t)-1;
+    int source_fd = -1;
+    int running_as_root;
+    int n;
+
+    if (s == NULL || exec_path == NULL || exec_path_cap == 0 ||
+        s->id <= 0 || s->argv[0] == NULL || s->argv[0][0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+
+    running_as_root = (geteuid() == 0);
+    if (get_job_dir(s->id, job_dir, sizeof(job_dir)) < 0)
+        return -1;
+
+    n = snprintf(checkpoint_dir, sizeof(checkpoint_dir), "%s/%s",
+                 job_dir, OSN_CHECKPOINT_SUBDIR);
+    if (n < 0 || (size_t)n >= sizeof(checkpoint_dir)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    /* Open the source before chdir, but perform the copy after chdir. */
+    binary_name[0] = '\0';
+    if (s->binary_path != NULL) {
+        const char *base = strrchr(s->binary_path, '/');
+        base = base ? base + 1 : s->binary_path;
+        if (*base == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0 ||
+            strlen(base) > NAME_MAX) {
+            errno = EINVAL;
+            return -1;
+        }
+        snprintf(binary_name, sizeof(binary_name), "%s", base);
+
+        int source_flags = O_RDONLY;
+#ifdef O_CLOEXEC
+        source_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+        source_flags |= O_NOFOLLOW;
+#endif
+        source_fd = open(s->binary_path, source_flags);
+        if (source_fd < 0) {
+            log_line("WORKER", "Opening binary for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+        if (fstat(source_fd, &source_st) < 0) {
+            int saved_errno = errno;
+            close(source_fd);
+            errno = saved_errno;
+            log_line("WORKER", "Could not inspect binary for job %d: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+        if (!S_ISREG(source_st.st_mode)) {
+            close(source_fd);
+            errno = EINVAL;
+            log_line("WORKER", "Binary for job %d is not a regular file", s->id);
+            return -1;
+        }
+    }
+
+    /* Step 1: enter the per-job directory, then copy the uploaded binary. */
+    if (chdir(job_dir) < 0) {
+        int saved_errno = errno;
+        if (source_fd >= 0)
+            close(source_fd);
+        errno = saved_errno;
+        log_line("WORKER", "chdir for job %d failed: %s", s->id, strerror(errno));
+        return -1;
+    }
+
+    if (source_fd >= 0) {
+        if (copy_fd_into_job(source_fd, binary_name) < 0) {
+            int saved_errno = errno;
+            close(source_fd);
+            errno = saved_errno;
+            log_line("WORKER", "Copying binary for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+        close(source_fd);
+    }
+
+    /* Step 1 continued: chown the whole job tree before dropping privileges. */
+    if (running_as_root) {
+        nobody = getpwnam("nobody");
+        if (nobody == NULL) {
+            errno = ENOENT;
+            log_line("WORKER", "Could not find the nobody account for job %d", s->id);
+            return -1;
+        }
+        nobody_uid = nobody->pw_uid;
+        nobody_gid = nobody->pw_gid;
+
+        if (chown_job_tree(job_dir, nobody_uid, nobody_gid) < 0) {
+            log_line("WORKER", "Changing ownership of job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+    }
+
+    if (setenv("OSN_CHECKPOINT_DIR", checkpoint_dir, 1) < 0) {
+        log_line("WORKER", "Setting checkpoint environment for job %d failed: %s",
+                 s->id, strerror(errno));
+        return -1;
+    }
+
+    /* Step 2: clear supplementary groups, then setgid() before setuid(). */
+    if (running_as_root) {
+        if (setgroups(0, NULL) < 0) {
+            log_line("WORKER", "setgroups for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+        if (setgid(nobody_gid) < 0) {
+            log_line("WORKER", "setgid for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+        if (setuid(nobody_uid) < 0) {
+            log_line("WORKER", "setuid for job %d failed: %s",
+                     s->id, strerror(errno));
+            return -1;
+        }
+        if (geteuid() == 0 || getuid() == 0) {
+            errno = EPERM;
+            log_line("WORKER", "Job %d still has root credentials after setuid", s->id);
+            return -1;
+        }
+    }
+
+    /* Steps 3-5: set CPU, address-space, and process-count limits. */
+    if (set_job_limits(s) < 0)
+        return -1;
+
+    if (s->binary_path != NULL)
+        n = snprintf(exec_path, exec_path_cap, "%s/%s", job_dir, binary_name);
+    else
+        n = snprintf(exec_path, exec_path_cap, "%s", s->argv[0]);
+    if (n < 0 || (size_t)n >= exec_path_cap) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    return 0;
 }
 
 void jobsetup_init(void)
 {
     if (geteuid() != 0) {
-        log_line("WORKER", "WARNING: not running as root - jobs will run without privilege dropping");
+        /* One warning for the worker process, not one per job. */
+        log_line("WORKER",
+                 "WARNING: worker is not root; jobs will run without chown or privilege dropping");
     }
+    log_line("WORKER", "Job setup system initialized");
 }
 
-int jobsetup_prepare(int id)
+static int remove_tree_entry(const char *path, const struct stat *st,
+                             int type, struct FTW *ftw)
 {
-    char job_dir[JOBSETUP_PATH_CAP];
-    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0) {
-        return -1;
-    }
-
-    /* Remove any existing directory cleanly without following symlinks */
-    nftw(job_dir, remove_cb, 16, FTW_DEPTH | FTW_PHYS);
-
-    if (mkdir(job_dir, 0755) < 0 && errno != EEXIST) {
-        return -1;
-    }
-
-    char ckpt_dir[JOBSETUP_PATH_CAP];
-    snprintf(ckpt_dir, sizeof(ckpt_dir), "%s/checkpoint", job_dir);
-    if (mkdir(ckpt_dir, 0755) < 0 && errno != EEXIST) {
-        return -1;
-    }
-
-    char out_path[JOBSETUP_PATH_CAP];
-    snprintf(out_path, sizeof(out_path), "%s/output.log", job_dir);
-    int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (fd < 0) {
-        return -1;
-    }
-    close(fd);
-
-    if (geteuid() == 0) {
-        struct passwd *pw = getpwnam("nobody");
-        if (pw != NULL) {
-            chown_tree(job_dir, pw->pw_uid, pw->pw_gid);
-        }
-    }
-
-    return 0;
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
 }
 
 void jobsetup_cleanup(int id)
 {
     char job_dir[JOBSETUP_PATH_CAP];
-    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0) {
+    char checkpoint_dir[JOBSETUP_PATH_CAP];
+    struct stat st;
+    int n;
+
+    if (get_job_dir(id, job_dir, sizeof(job_dir)) < 0)
+        return;
+
+    /*
+     * /tmp is shared.  Do not chmod or recursively remove a path another
+     * local user planted with the predictable job-directory name.  A root
+     * worker may clean its own old directory or one previously chowned to
+     * nobody; an unprivileged worker may clean only its own directory.
+     */
+    if (lstat(job_dir, &st) < 0) {
+        if (errno != ENOENT)
+            log_line("WORKER", "Could not inspect job %d directory for cleanup: %s",
+                     id, strerror(errno));
         return;
     }
-    nftw(job_dir, remove_cb, 16, FTW_DEPTH | FTW_PHYS);
-}
-
-static void child_fatal(int err_fd, const char *stage, const char *detail)
-{
-    if (err_fd >= 0) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "%s: %s", stage, detail);
-        ssize_t w = write(err_fd, msg, strlen(msg));
-        (void)w;
-    }
-    _exit(126);
-}
-
-static int apply_rlimit(int resource, rlim_t soft, rlim_t hard)
-{
-    struct rlimit cur;
-    if (getrlimit(resource, &cur) < 0) {
-        return -1;
-    }
-    if (geteuid() != 0) {
-        if (hard > cur.rlim_max) {
-            hard = cur.rlim_max;
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        if (st.st_uid != geteuid()) {
+            log_line("WORKER", "Refusing to remove unowned job path for job %d", id);
+            return;
         }
-        if (soft > hard) {
-            soft = hard;
-        }
-    }
-    struct rlimit rl;
-    rl.rlim_cur = soft;
-    rl.rlim_max = hard;
-    return setrlimit(resource, &rl);
-}
-
-void jobsetup_child(const struct job_spec *s, int err_fd)
-{
-    /* 1. Close fds >= 3 except err_fd, stdin <- /dev/null, reset signals */
-    for (int fd = 3; fd < 256; fd++) {
-        if (fd != err_fd) {
-            close(fd);
-        }
-    }
-
-    int null_fd = open("/dev/null", O_RDONLY);
-    if (null_fd >= 0) {
-        dup2(null_fd, STDIN_FILENO);
-        if (null_fd > STDIN_FILENO && null_fd != err_fd) {
-            close(null_fd);
-        }
-    }
-
-    sigset_t set;
-    sigemptyset(&set);
-    sigprocmask(SIG_SETMASK, &set, NULL);
-
-    signal(SIGINT, SIG_DFL);
-    signal(SIGTERM, SIG_DFL);
-    signal(SIGPIPE, SIG_DFL);
-    signal(SIGXCPU, SIG_DFL);
-    signal(SIGCHLD, SIG_DFL);
-
-    /* 2. chdir into job dir, binary copy */
-    char job_dir[JOBSETUP_PATH_CAP];
-    if (get_job_dir(s->id, job_dir, sizeof(job_dir)) < 0) {
-        child_fatal(err_fd, "job_dir", "path too long");
-    }
-
-    if (chdir(job_dir) < 0) {
-        child_fatal(err_fd, "chdir", strerror(errno));
-    }
-
-    const char *run_cmd = s->argv[0];
-    char copied_cmd[JOBSETUP_PATH_CAP];
-
-    if (s->binary_path != NULL) {
-        const char *base = strrchr(s->binary_path, '/');
-        if (base != NULL) {
-            base++;
-        } else {
-            base = s->binary_path;
-        }
-
-        if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
-            child_fatal(err_fd, "binary_path", "invalid filename");
-        }
-
-        int src = open(s->binary_path, O_RDONLY);
-        if (src < 0) {
-            child_fatal(err_fd, "open_binary", strerror(errno));
-        }
-
-        int dst = open(base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0755);
-        if (dst < 0) {
-            close(src);
-            child_fatal(err_fd, "create_binary", strerror(errno));
-        }
-
-        char copy_buf[16384];
-        ssize_t n;
-        while ((n = read(src, copy_buf, sizeof(copy_buf))) > 0) {
-            ssize_t w = write(dst, copy_buf, (size_t)n);
-            if (w != n) {
-                close(src);
-                close(dst);
-                child_fatal(err_fd, "write_binary", strerror(errno));
-            }
-        }
-        close(src);
-        close(dst);
-
-        snprintf(copied_cmd, sizeof(copied_cmd), "./%s", base);
-        run_cmd = copied_cmd;
-    }
-
-    /* 3 & 4. Root only: chown tree to nobody, drop privileges */
-    if (geteuid() == 0) {
-        struct passwd *pw = getpwnam("nobody");
-        if (pw == NULL) {
-            child_fatal(err_fd, "getpwnam", "nobody user not found");
-        }
-
-        if (chown_tree(".", pw->pw_uid, pw->pw_gid) < 0) {
-            child_fatal(err_fd, "chown_tree", strerror(errno));
-        }
-
-        if (setgroups(0, NULL) < 0) {
-            child_fatal(err_fd, "setgroups", strerror(errno));
-        }
-
-        if (setgid(pw->pw_gid) < 0) {
-            child_fatal(err_fd, "setgid", strerror(errno));
-        }
-
-        if (setuid(pw->pw_uid) < 0) {
-            child_fatal(err_fd, "setuid", strerror(errno));
-        }
-
-        if (getuid() == 0 || geteuid() == 0) {
-            child_fatal(err_fd, "privilege_drop", "still running as root");
-        }
-    }
-
-    /* 5. Resource limits */
-    if (s->time_s > 0) {
-        apply_rlimit(RLIMIT_CPU, (rlim_t)s->time_s, (rlim_t)(s->time_s + 1));
-    }
-
-    if (s->ram_mb > 0) {
-        rlim_t ram_bytes = (rlim_t)s->ram_mb * 1024ULL * 1024ULL;
-#ifdef __linux__
-        if (apply_rlimit(RLIMIT_AS, ram_bytes, ram_bytes) < 0) {
-            child_fatal(err_fd, "setrlimit_as", strerror(errno));
-        }
-#else
-        (void)apply_rlimit(RLIMIT_AS, ram_bytes, ram_bytes);
-#endif
-    }
-
-    apply_rlimit(RLIMIT_NPROC, OSN_NPROC_LIMIT, OSN_NPROC_LIMIT);
-    apply_rlimit(RLIMIT_CORE, 0, 0);
-
-    /* 6. Environment */
-    char ckpt_path[JOBSETUP_PATH_CAP];
-    snprintf(ckpt_path, sizeof(ckpt_path), "%s/checkpoint", job_dir);
-    setenv("OSN_CHECKPOINT_DIR", ckpt_path, 1);
-
-    char id_str[32];
-    snprintf(id_str, sizeof(id_str), "%d", s->id);
-    setenv("OSN_JOB_ID", id_str, 1);
-
-    /* 7. Output redirection to output.log */
-    int out_fd = open("output.log", O_WRONLY | O_APPEND | O_NOFOLLOW);
-    if (out_fd < 0) {
-        child_fatal(err_fd, "open_output_log", strerror(errno));
-    }
-
-    if (dup2(out_fd, STDOUT_FILENO) < 0 || dup2(out_fd, STDERR_FILENO) < 0) {
-        close(out_fd);
-        child_fatal(err_fd, "dup2_output", strerror(errno));
-    }
-    close(out_fd);
-    close(err_fd);
-
-    /* 8. Exec */
-    if (s->binary_path != NULL) {
-        char *child_argv[EXEC_MAX_ARGS + 1];
-        child_argv[0] = (char *)run_cmd;
-        int k = 1;
-        while (s->argv[k] != NULL && k < EXEC_MAX_ARGS) {
-            child_argv[k] = s->argv[k];
-            k++;
-        }
-        child_argv[k] = NULL;
-        execv(run_cmd, child_argv);
+        /* A symlink owned by this worker is safe to unlink without following. */
     } else {
-        execvp(s->argv[0], s->argv);
+        int owner_ok = (st.st_uid == geteuid());
+        if (!owner_ok && geteuid() == 0) {
+            struct passwd *nobody = getpwnam("nobody");
+            owner_ok = (nobody != NULL && st.st_uid == nobody->pw_uid);
+        }
+        if (!owner_ok) {
+            log_line("WORKER", "Refusing to remove job %d directory owned by UID %lu",
+                     id, (unsigned long)st.st_uid);
+            return;
+        }
+
+        if (geteuid() == 0 && chmod(job_dir, 0700) < 0) {
+            log_line("WORKER", "Could not make job %d directory removable: %s",
+                     id, strerror(errno));
+            return;
+        }
+        n = snprintf(checkpoint_dir, sizeof(checkpoint_dir), "%s/%s",
+                     job_dir, OSN_CHECKPOINT_SUBDIR);
+        if (n >= 0 && (size_t)n < sizeof(checkpoint_dir) &&
+            lstat(checkpoint_dir, &st) == 0 &&
+            S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) &&
+            geteuid() == 0)
+            (void)chmod(checkpoint_dir, 0700);
     }
 
-    _exit(127);
+    errno = 0;
+    int rc = nftw(job_dir, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
+    if (rc != 0) {
+        if (rc < 0 && errno == ENOENT)
+            return;
+        log_line("WORKER", "Could not clean job %d directory: %s",
+                 id, (errno != 0) ? strerror(errno) : "directory traversal failed");
+    } else {
+        log_line("WORKER", "Cleaned up job %d directory", id);
+    }
 }
