@@ -57,6 +57,12 @@ static void send_line_block(struct mock_peer *p, const char *const *lines, size_
     line_sendf(&p->c, "%s", TXT_END);
 }
 
+/* Mock cron templates: just enough to answer crons / cancel-cron the way the
+   real scheduler does (it never injects jobs). */
+#define MOCK_MAX_CRONS 16
+static struct { int every; int cancelled; char cmd[128]; } mock_crons[MOCK_MAX_CRONS];
+static int mock_ncrons;
+
 static void handle_command(struct mock_peer *p, char *line)
 {
     char *rest = strchr(line, ' ');
@@ -89,8 +95,18 @@ static void handle_command(struct mock_peer *p, char *line)
         };
         send_line_block(p, rows, sizeof(rows) / sizeof(rows[0]));
     } else if (strcmp(line, TXT_SUBMIT) == 0) {
-        int id = next_job_id++;
-        line_sendf(&p->c, "%s %s %d QUEUED", TXT_OK, TXT_SUBMITTED, id);
+        const char *every = strstr(rest, " -every ");
+        if (every != NULL && mock_ncrons < MOCK_MAX_CRONS) {
+            /* Like the real scheduler: a template with its own ID, not a job. */
+            int n = mock_ncrons++;
+            mock_crons[n].every = atoi(every + strlen(" -every "));
+            snprintf(mock_crons[n].cmd, sizeof(mock_crons[n].cmd), "%.*s",
+                     (int)strcspn(rest, " "), rest);
+            line_sendf(&p->c, "%s %s %d %d", TXT_OK, TXT_CRON, n + 1, mock_crons[n].every);
+        } else {
+            int id = next_job_id++;
+            line_sendf(&p->c, "%s %s %d QUEUED", TXT_OK, TXT_SUBMITTED, id);
+        }
     } else if (strcmp(line, TXT_STATUS) == 0) {
         int id = atoi(rest);
         char row[256];
@@ -124,12 +140,31 @@ static void handle_command(struct mock_peer *p, char *line)
             line_sendf(&p->c, "%s %d -- Follow stopped by user --", TXT_LOGEND, id);
         }
     } else if (strcmp(line, TXT_MIGRATE) == 0) {
-        line_sendf(&p->c, "%s MIGRATE received (mock scheduler does not move real jobs)", TXT_OK);
+        line_sendf(&p->c, "%s Migrating Job %d off Worker 1001. It will resume from checkpoint #3. (mock)",
+                   TXT_OK, atoi(rest));
     } else if (strcmp(line, TXT_CRONS) == 0) {
-        const char *rows[] = { "Recurring jobs (mock): none" };
-        send_line_block(p, rows, 1);
+        if (mock_ncrons == 0) {
+            const char *rows[] = { "Recurring jobs (mock): none" };
+            send_line_block(p, rows, 1);
+        } else {
+            line_sendf(&p->c, "%s %-4s %-8s %-6s %-10s %-16s %s", TXT_LINE,
+                       "ID", "Every", "Runs", "Status", "User", "Command");
+            for (int k = 0; k < mock_ncrons; k++)
+                line_sendf(&p->c, "%s %-4d %-7ds %-6d %-10s %-16s %s", TXT_LINE, k + 1,
+                           mock_crons[k].every, 0, mock_crons[k].cancelled ? "cancelled" : "active",
+                           p->username, mock_crons[k].cmd);
+            line_sendf(&p->c, "%s", TXT_END);
+        }
     } else if (strcmp(line, TXT_CANCEL_CRON) == 0) {
-        line_sendf(&p->c, "%s No mock cron job with ID %d", TXT_ERR, atoi(rest));
+        int id = atoi(rest);
+        if (id < 1 || id > mock_ncrons)
+            line_sendf(&p->c, "%s No mock cron job with ID %d", TXT_ERR, id);
+        else if (mock_crons[id - 1].cancelled)
+            line_sendf(&p->c, "%s Cron %d is already cancelled", TXT_ERR, id);
+        else {
+            mock_crons[id - 1].cancelled = 1;
+            line_sendf(&p->c, "%s Cron %d cancelled (mock)", TXT_OK, id);
+        }
     } else {
         line_sendf(&p->c, "%s Unknown command '%s'", TXT_ERR, line);
     }

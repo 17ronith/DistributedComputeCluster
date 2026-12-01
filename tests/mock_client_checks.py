@@ -48,6 +48,10 @@ def main() -> int:
             "migrate 1",
             "crons",
             "cancel-cron 1",
+            "submit ls -cores 1 -ram 64 -time 5 -prio 2 -every 30",
+            "crons",
+            "cancel-cron 1",
+            "cancel-cron 1",
             "exit",
             "",
         ])
@@ -72,9 +76,13 @@ def main() -> int:
             ("follow streams live chunks", "Mock live chunk 1 for job 2"),
             ("follow completion footer", "Job 2 finished (MOCK)"),
             ("asynchronous event during follow", "Mock scheduler periodic event"),
-            ("migrate command transport", "MIGRATE received"),
+            ("migrate reply shown", "[Client] Migrating Job 1 off Worker 1001"),
             ("crons response", "Recurring jobs (mock): none"),
             ("cancel-cron response", "No mock cron job with ID 1"),
+            ("submit -every shows the cron ID", "Recurring job registered. Cron ID assigned: 1 (every 30 s)"),
+            ("crons lists the template", "active     mock_test"),
+            ("cancel-cron of a live template", "[Client] Cron 1 cancelled"),
+            ("cancel-cron twice is an error", "Error: Cron 1 is already cancelled"),
         ]:
             check(name, marker in output, output[-1000:])
 
