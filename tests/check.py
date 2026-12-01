@@ -755,17 +755,18 @@ def submit_id(cl, line):
     return r.split()[2] if r.startswith("OK SUBMITTED") else "?"
 
 def m3_preempt():
+    # 64 MB, not 10: a sanitizer build makes even a sleeping job bigger than 10 MB.
     print("\n== 10: preemptible jobs")
     sleep = prog("t_sleep", "t_preempt_sleep")
     c = Cluster("PRIORITY")
     w = c.worker(cores=2)
     md, lz = Client(c.port, "mdot"), Client(c.port, "lordz")
-    older = submit_id(md, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 3 -preemptible" % sleep)
-    newer = submit_id(md, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 3 -preemptible" % sleep)
+    older = submit_id(md, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 3 -preemptible" % sleep)
+    newer = submit_id(md, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 3 -preemptible" % sleep)
     for j in (older, newer):
         md.wait(r"Job %s RUNNING" % j, 5)
     k = md.mark()
-    urgent = submit_id(lz, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 1" % sleep)
+    urgent = submit_id(lz, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 1" % sleep)
     check("priority 1 job runs by preempting", lz.wait(r"Job %s RUNNING on Worker %d" % (urgent, w.id), 5) is not None)
     log = c.sched.text()
     check("among equal priorities, the newest is the victim",
@@ -784,18 +785,18 @@ def m3_preempt():
     c = Cluster("PRIORITY")
     w = c.worker(cores=3)
     md, lz = Client(c.port, "mdot"), Client(c.port, "lordz")
-    p2 = submit_id(md, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 2 -preemptible" % sleep)
-    p3 = submit_id(md, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 3 -preemptible" % sleep)
-    plain = submit_id(md, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 3" % sleep)
+    p2 = submit_id(md, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 2 -preemptible" % sleep)
+    p3 = submit_id(md, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 3 -preemptible" % sleep)
+    plain = submit_id(md, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 3" % sleep)
     for j in (p2, p3, plain):
         md.wait(r"Job %s RUNNING" % j, 5)
-    urgent = submit_id(lz, "SUBMIT %s -cores 1 -ram 10 -time 60 -prio 1" % sleep)
+    urgent = submit_id(lz, "SUBMIT %s -cores 1 -ram 64 -time 60 -prio 1" % sleep)
     lz.wait(r"Job %s RUNNING" % urgent, 5)
     log = c.sched.text()
     check("lowest priority (highest number) preempted first, and only one",
           "Preempting Job %s " % p3 in log and "Preempting Job %s " % p2 not in log and
           "Preempting Job %s " % plain not in log)
-    big = submit_id(lz, "SUBMIT %s -cores 3 -ram 10 -time 60 -prio 1" % sleep)
+    big = submit_id(lz, "SUBMIT %s -cores 3 -ram 64 -time 60 -prio 1" % sleep)
     time.sleep(2)
     st = lz.cmd("STATUS " + big) or ""
     check("not enough preemptible cores: nothing is killed, job waits",
