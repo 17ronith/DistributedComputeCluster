@@ -12,6 +12,8 @@ struct job_spec {
     char *argv[EXEC_MAX_ARGS];  // ends with NULL; argv[0] is the command or file name
     int   cores, ram_mb, time_s, gpu, prio;
     const char *binary_path;    // file to copy into the job folder, or NULL to run argv[0] as a normal command
+    const char *ckpt_data;      // saved checkpoint to restore as checkpoint/state (section 14), or NULL
+    size_t      ckpt_len;
 };
 
 // Called with new output from the job.

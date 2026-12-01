@@ -210,6 +210,50 @@ static int report_start_failure(int id, const char *message)
     return -1;
 }
 
+/*
+ * Put a checkpoint saved on another worker into checkpoint/state before the
+ * job starts, so it resumes instead of starting over (section 14). The child
+ * chowns the whole job tree, so the job can read and replace it.
+ */
+static int restore_checkpoint(int id, const char *data, size_t len)
+{
+    char path[EXEC_PATH_CAP];
+    int n = snprintf(path, sizeof(path), OSN_JOB_DIR_FMT "/%s/%s",
+                     id, OSN_CHECKPOINT_SUBDIR, OSN_CHECKPOINT_FILE);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags, 0600);
+    if (fd < 0)
+        return -1;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(fd, data + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            close(fd);
+            unlink(path);
+            errno = saved;
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    if (close(fd) < 0)
+        return -1;
+    log_line("WORKER", "Restored checkpoint for job %d (%zu bytes)", id, len);
+    return 0;
+}
+
 /* Start a new job. */
 int exec_start(const struct job_spec *s)
 {
@@ -240,6 +284,11 @@ int exec_start(const struct job_spec *s)
     if (create_job_dirs(s->id) < 0) {
         char reason[OSN_MAX_REASON];
         snprintf(reason, sizeof(reason), "Could not create job directories: %s", strerror(errno));
+        return report_start_failure(s->id, reason);
+    }
+    if (s->ckpt_data != NULL && restore_checkpoint(s->id, s->ckpt_data, s->ckpt_len) < 0) {
+        char reason[OSN_MAX_REASON];
+        snprintf(reason, sizeof(reason), "Could not restore checkpoint: %s", strerror(errno));
         return report_start_failure(s->id, reason);
     }
 
