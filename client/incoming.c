@@ -63,6 +63,17 @@ int incoming_handle_line(struct session *s, const char *line)
                 snprintf(id_msg, sizeof(id_msg), "Job ID assigned: %s", id_str);
                 ui_info(id_msg);
             }
+        } else if (strncmp(rest, TXT_CRON " ", strlen(TXT_CRON) + 1) == 0) {
+            /* "OK CRON <template_id> <every_s>" from a submit with -every */
+            int cron_id = 0, every = 0;
+            char msg[128];
+            if (sscanf(rest + strlen(TXT_CRON) + 1, "%d %d", &cron_id, &every) == 2)
+                snprintf(msg, sizeof(msg),
+                         "Recurring job registered. Cron ID assigned: %d (every %d s)",
+                         cron_id, every);
+            else
+                snprintf(msg, sizeof(msg), "Recurring job registered.");
+            ui_info(msg);
         } else {
             ui_reply_ok(rest);
         }
@@ -92,4 +103,54 @@ int incoming_handle_line(struct session *s, const char *line)
     /* Fallback / other lines */
     ui_verbatim(line);
     return 0;
+}
+
+/* "LOGEND <id>" or "LOGEND <id> <footer>": the logs request is over. */
+static void handle_logend(struct session *s, const char *rest)
+{
+    while (*rest && !isspace((unsigned char)*rest)) rest++;   /* skip the id */
+    while (*rest && isspace((unsigned char)*rest)) rest++;
+    if (*rest) ui_verbatim(rest);
+
+    s->following_job = 0;
+    s->unfollow_sent = 0;
+    s->pending_request = 0;
+    ui_show_prompt();
+}
+
+int incoming_process(struct session *s)
+{
+    struct buf *in = &s->conn.in;
+
+    for (;;) {
+        /* Raw log bytes come first: they may contain anything, even newlines. */
+        if (s->log_raw_remaining > 0) {
+            if (in->len == 0) return 0;
+            size_t n = in->len < s->log_raw_remaining ? in->len : s->log_raw_remaining;
+            fwrite(in->data, 1, n, stdout);
+            fflush(stdout);
+            buf_consume(in, n);
+            s->log_raw_remaining -= n;
+            continue;
+        }
+
+        char line[OSN_MAX_LINE];
+        int r = line_next(&s->conn, line, sizeof(line));
+        if (r < 0) return -1;
+        if (r == 0) return 0;
+
+        size_t dl = strlen(TXT_LOGDATA), el = strlen(TXT_LOGEND);
+        if (strncmp(line, TXT_LOGDATA, dl) == 0 && line[dl] == ' ') {
+            int id = 0;
+            unsigned long long n = 0;
+            if (sscanf(line + dl + 1, "%d %llu", &id, &n) != 2) return -1;
+            s->log_raw_job = id;
+            s->log_raw_remaining = (size_t)n;
+        } else if (strncmp(line, TXT_LOGEND, el) == 0 &&
+                   (line[el] == ' ' || line[el] == '\0')) {
+            handle_logend(s, line + el);
+        } else {
+            incoming_handle_line(s, line);
+        }
+    }
 }
