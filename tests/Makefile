@@ -18,7 +18,7 @@ endif
 include $(ROOT)/config.mk
 
 # Test program names
-TEST_NAMES := chatty sleeper segv fpe exit3 ignore_term infinite_loop leak writer_home timeout_test ckpt_counter lru_a lru_b lru_c
+TEST_NAMES := hello chatty sleeper segv fpe exit3 ignore_term infinite_loop leak writer_home timeout_test ckpt_counter lru_a lru_b lru_c
 
 # Output directory: bin/tests/ relative to project root
 BIN := $(ROOT)/bin
@@ -38,6 +38,9 @@ ifeq ($(ROOT),..)
 else
     SRC_PREFIX := tests/
 endif
+
+$(BIN)/tests/hello: $(SRC_PREFIX)hello.c $(LIBCOMMON)
+	$(CC) $(CFLAGS) -o $@ $(SRC_PREFIX)hello.c $(LIBCOMMON) $(LDFLAGS)
 
 $(BIN)/tests/chatty: $(SRC_PREFIX)chatty.c $(LIBCOMMON)
 	$(CC) $(CFLAGS) -o $@ $(SRC_PREFIX)chatty.c $(LIBCOMMON) $(LDFLAGS)
@@ -94,9 +97,11 @@ clean:
 	rm -f $(addprefix $(BIN)/tests/,$(TEST_NAMES))
 	rm -f $(BIN)/exec_driver
 
-# Test target: run exec_checks.sh and client_checks.sh if they exist
+# Run all suites in one shell so the make target has one child to wait for.
 test:
-	@if [ -f exec_checks.sh ]; then sh exec_checks.sh; else echo "exec_checks.sh not found"; fi
-	@if [ -f client_checks.sh ]; then sh client_checks.sh; else echo "client_checks.sh not found"; fi
+	@set -e; \
+	  sh exec_checks.sh; \
+	  sh client_checks.sh; \
+	  python3 mock_client_checks.py
 
 .PHONY: all clean test

@@ -58,7 +58,12 @@ int session_init(struct session *s, const char *cli_ip, int cli_port,
         return -1;
     }
 
-    set_nonblock(fd);
+    if (set_nonblock(fd) < 0) {
+        fprintf(stderr, "[Client] Error: Could not make scheduler socket nonblocking: %s\n",
+                strerror(errno));
+        close(fd);
+        return -1;
+    }
     conn_init(&s->conn, fd);
     s->connected = 1;
     printf("[Client] Connected to Scheduler.\n");
@@ -119,15 +124,18 @@ int session_login(struct session *s, const char *user)
     if (s == NULL || !s->connected) return -1;
 
     line_sendf(&s->conn, "%s %s", TXT_USER, user);
-    conn_flush(&s->conn);
+    if (conn_flush(&s->conn) < 0) {
+        fprintf(stderr, "[Client] Could not send login to scheduler\n");
+        return -1;
+    }
 
-    /* Wait synchronously for WELCOME or ERR */
+    /* Wait synchronously for WELCOME or ERR. */
     while (s->connected) {
-        int n = conn_fill(&s->conn);
-        if (n < 0 && s->conn.in.len == 0) {
-            fprintf(stderr, "[Client] Connection closed by scheduler during login\n");
+        if (conn_pending(&s->conn) && conn_flush(&s->conn) < 0) {
+            fprintf(stderr, "[Client] Could not finish sending login to scheduler\n");
             return -1;
         }
+        int n = conn_fill(&s->conn);
 
         char line[OSN_MAX_LINE];
         int r = line_next(&s->conn, line, sizeof(line));
@@ -136,19 +144,25 @@ int session_login(struct session *s, const char *user)
             return -1;
         }
         if (r == 1) {
-            if (strncmp(line, TXT_WELCOME, strlen(TXT_WELCOME)) == 0) {
+            if (strncmp(line, TXT_WELCOME, strlen(TXT_WELCOME)) == 0 &&
+                (line[strlen(TXT_WELCOME)] == ' ' || line[strlen(TXT_WELCOME)] == '\0')) {
                 strncpy(s->user, user, sizeof(s->user) - 1);
                 s->logged_in = 1;
                 printf("Logged in as %s.\n", s->user);
                 fflush(stdout);
                 return 0;
-            } else if (strncmp(line, TXT_ERR, strlen(TXT_ERR)) == 0) {
+            } else if (strncmp(line, TXT_ERR, strlen(TXT_ERR)) == 0 &&
+                       (line[strlen(TXT_ERR)] == ' ' || line[strlen(TXT_ERR)] == '\0')) {
                 const char *msg = line + strlen(TXT_ERR);
                 while (*msg && isspace((unsigned char)*msg)) msg++;
                 printf("[Client] Login failed: %s\n", msg);
                 fflush(stdout);
                 return -1;
             }
+        }
+        if (n < 0) {
+            fprintf(stderr, "[Client] Connection closed by scheduler during login\n");
+            return -1;
         }
         usleep(10000); /* 10ms */
     }

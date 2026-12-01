@@ -36,26 +36,35 @@ static int parse_nonneg_int(const char *s, int *out)
 
 static int validate_depends_on(const char *list)
 {
-    if (list == NULL || *list == '\0') return 0;
-    char buf[1024];
-    if (strlen(list) >= sizeof(buf)) return 0;
-    strncpy(buf, list, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+    if (list == NULL || *list == '\0')
+        return 0;
 
-    char *saveptr;
-    char *tok = strtok_r(buf, ",", &saveptr);
-    if (tok == NULL) return 0;
+    /* Accept comma-separated positive job IDs or group IDs prefixed by g. */
+    const char *p = list;
+    while (*p != '\0') {
+        if (*p == 'g')
+            p++;
+        if (!isdigit((unsigned char)*p))
+            return 0;
 
-    while (tok != NULL) {
-        if (*tok == '\0') return 0;
-        const char *p = tok;
-        if (*p == 'g') p++;
-        if (*p == '\0') return 0;
-        while (*p) {
-            if (!isdigit((unsigned char)*p)) return 0;
+        unsigned long value = 0;
+        while (isdigit((unsigned char)*p)) {
+            unsigned int digit = (unsigned int)(*p - '0');
+            if (value > (unsigned long)(INT_MAX - digit) / 10UL)
+                return 0;
+            value = value * 10UL + digit;
             p++;
         }
-        tok = strtok_r(NULL, ",", &saveptr);
+        if (value == 0)
+            return 0;
+
+        if (*p == ',') {
+            p++;
+            if (*p == '\0')
+                return 0; /* trailing comma */
+        } else if (*p != '\0') {
+            return 0;
+        }
     }
     return 1;
 }
@@ -90,6 +99,9 @@ static void print_help(void)
 int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
                 char *err_msg, size_t err_cap)
 {
+    if (out_cmd == NULL || out_cap == 0 || err_msg == NULL || err_cap == 0)
+        return -1;
+    out_cmd[0] = '\0';
     if (input_line == NULL) return 0;
 
     size_t in_len = strlen(input_line);
@@ -143,7 +155,11 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     if (strcmp(verb, "status") == 0) {
         char *id_str = strtok_r(NULL, " \t", &saveptr);
         int id;
-        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+        if (!parse_pos_int(id_str, &id)) {
+            snprintf(err_msg, err_cap, "Invalid job ID");
+            return -1;
+        }
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
             snprintf(err_msg, err_cap, "Usage: status <job_id>");
             return -1;
         }
@@ -154,7 +170,11 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     if (strcmp(verb, "cancel") == 0) {
         char *id_str = strtok_r(NULL, " \t", &saveptr);
         int id;
-        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+        if (!parse_pos_int(id_str, &id)) {
+            snprintf(err_msg, err_cap, "Invalid job ID");
+            return -1;
+        }
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
             snprintf(err_msg, err_cap, "Usage: cancel <job_id>");
             return -1;
         }
@@ -167,7 +187,7 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
         char *mode = strtok_r(NULL, " \t", &saveptr);
         int id;
         if (!parse_pos_int(id_str, &id)) {
-            snprintf(err_msg, err_cap, "Usage: logs <job_id> [-f]");
+            snprintf(err_msg, err_cap, "Invalid job ID");
             return -1;
         }
         if (mode != NULL && strcmp(mode, "-f") != 0) {
@@ -185,7 +205,11 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     if (strcmp(verb, "migrate") == 0) {
         char *id_str = strtok_r(NULL, " \t", &saveptr);
         int id;
-        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+        if (!parse_pos_int(id_str, &id)) {
+            snprintf(err_msg, err_cap, "Invalid job ID");
+            return -1;
+        }
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
             snprintf(err_msg, err_cap, "Usage: migrate <job_id>");
             return -1;
         }
@@ -205,7 +229,11 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     if (strcmp(verb, "cancel-cron") == 0) {
         char *id_str = strtok_r(NULL, " \t", &saveptr);
         int id;
-        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+        if (!parse_pos_int(id_str, &id)) {
+            snprintf(err_msg, err_cap, "Invalid cron ID");
+            return -1;
+        }
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
             snprintf(err_msg, err_cap, "Usage: cancel-cron <cron_id>");
             return -1;
         }
@@ -375,6 +403,12 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
         }
         if (has_every && offset < (int)out_cap) {
             offset += snprintf(out_cmd + offset, out_cap - offset, " -every %d", every);
+        }
+        if (offset < 0 || (size_t)offset >= out_cap) {
+            if (out_cap > 0)
+                out_cmd[0] = '\0';
+            snprintf(err_msg, err_cap, "Submit command is too long");
+            return -1;
         }
 
         return 1;

@@ -102,6 +102,26 @@ check_output "status invalid id" \
     "printf 'status 0\nexit\n' | ./bin/client 127.0.0.1 $SCHED_PORT -user lordz -discovery-port $DISC_PORT" \
     "[Client] Error: Invalid job ID"
 
+# 10a. Local validation: malformed logs ID
+check_output "logs invalid id" \
+    "printf 'logs abc\nexit\n' | ./bin/client 127.0.0.1 $SCHED_PORT -user lordz -discovery-port $DISC_PORT" \
+    "[Client] Error: Invalid job ID"
+
+# 10b. Local validation: invalid migrate ID
+check_output "migrate invalid id" \
+    "printf 'migrate 0\nexit\n' | ./bin/client 127.0.0.1 $SCHED_PORT -user lordz -discovery-port $DISC_PORT" \
+    "[Client] Error: Invalid job ID"
+
+# 10c. Local validation: invalid cron ID
+check_output "cancel-cron invalid id" \
+    "printf 'cancel-cron 0\nexit\n' | ./bin/client 127.0.0.1 $SCHED_PORT -user lordz -discovery-port $DISC_PORT" \
+    "[Client] Error: Invalid cron ID"
+
+# 10d. Local validation: empty dependency item
+check_output "submit malformed dependency list" \
+    "printf 'submit ls -cores 1 -ram 64 -time 5 -prio 1 -depends-on 1,,2\nexit\n' | ./bin/client 127.0.0.1 $SCHED_PORT -user lordz -discovery-port $DISC_PORT" \
+    "[Client] Error: -depends-on requires a comma-separated list"
+
 # 11. Nodes table display
 check_output "nodes command" \
     "printf 'nodes\nexit\n' | ./bin/client 127.0.0.1 $SCHED_PORT -user lordz -discovery-port $DISC_PORT" \

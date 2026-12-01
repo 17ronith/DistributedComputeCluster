@@ -80,6 +80,17 @@ int main(int argc, char *argv[])
     net_init();
     ui_init();
 
+    /*
+     * stdin is multiplexed with the scheduler socket using poll().  The
+     * stdio default buffer can read several piped command lines at once;
+     * poll() then sees an empty kernel pipe while later commands remain
+     * hidden in stdin's userspace buffer.  Keep stdin unbuffered so every
+     * fgets() consumes only bytes that poll() has made available.
+     */
+    if (setvbuf(stdin, NULL, _IONBF, 0) != 0) {
+        fprintf(stderr, "[Client] Warning: could not disable stdin buffering\n");
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_sigint;

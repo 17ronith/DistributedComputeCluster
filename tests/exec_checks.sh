@@ -30,17 +30,39 @@ check() {
     fi
 }
 
-check_not_running() {
+check_group_children_gone() {
     desc="$1"
-    proc_name="$2"
-    if pgrep -f "$proc_name" >/dev/null 2>&1; then
-        echo "FAIL: $desc (process $proc_name still running)"
-        pkill -9 -f "$proc_name" 2>/dev/null
-        FAIL=$((FAIL + 1))
+    pid_file="$2"
+    alive=0
+    if [ -f "$pid_file" ]; then
+        while IFS= read -r child_pid; do
+            case "$child_pid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if kill -0 "$child_pid" 2>/dev/null; then
+                state=$(ps -o stat= -p "$child_pid" 2>/dev/null | tr -d ' ')
+                case "$state" in
+                    ''|Z*) ;;
+                    *) alive=1 ;;
+                esac
+            fi
+        done < "$pid_file"
     else
+        alive=1
+    fi
+
+    if [ "$alive" -eq 0 ]; then
         echo "PASS: $desc"
         PASS=$((PASS + 1))
+    else
+        echo "FAIL: $desc (one or more recorded process-group children remain alive)"
+        while IFS= read -r child_pid; do
+            case "$child_pid" in ''|*[!0-9]*) continue ;; esac
+            kill -9 "$child_pid" 2>/dev/null || true
+        done < "$pid_file"
+        FAIL=$((FAIL + 1))
     fi
+    rm -f "$pid_file"
 }
 
 echo "=== Running C1-C5 Exec Checks ==="
@@ -75,12 +97,30 @@ check "cancel kill" "./bin/exec_driver -bin bin/tests/sleeper -kill CANCEL@1 -- 
 # 10. Migrate kill on ignore_term (grace period escalation)
 check "migrate grace period escalation" "./bin/exec_driver -bin bin/tests/ignore_term -kill MIGRATE@1 -- ignore_term" "Stopped for migration"
 
-# 11. Group kill cleans up child background processes
-./bin/exec_driver -kill CANCEL@1 -- /bin/sh -c 'sleep 30 & sleep 30 & wait' >/dev/null 2>&1
-check_not_running "group kill cleans background children" "sleep 30"
+# 11. Group kill cleans up child background processes.  Record the exact
+# child PIDs so this test never kills unrelated processes named "sleep".
+GROUP_PID_FILE="/tmp/osn_group_kill_$$.pids"
+: > "$GROUP_PID_FILE"
+chmod 0666 "$GROUP_PID_FILE"
+./bin/exec_driver -kill CANCEL@1 -- /bin/sh -c "sleep 30 & echo \$! >> '$GROUP_PID_FILE'; sleep 30 & echo \$! >> '$GROUP_PID_FILE'; wait" >/dev/null 2>&1
+sleep 0.2
+check_group_children_gone "group kill cleans background children" "$GROUP_PID_FILE"
 
 # 12. Telemetry
 check "telemetry reporting" "./bin/exec_driver -telem -ram 2000 -time 1 -bin bin/tests/leak -- leak" "TELEM job 1:"
+
+# A very short job may finish before the first live sample; wait4() must still
+# report its final non-zero peak RSS.
+SHORT_OUT=$(./bin/exec_driver -bin bin/tests/hello -- hello 2>&1)
+SHORT_PEAK=$(printf '%s\n' "$SHORT_OUT" | sed -n 's/^Peak memory: \([0-9][0-9]*\) KB$/\1/p' | tail -n 1)
+if [ -n "$SHORT_PEAK" ] && [ "$SHORT_PEAK" -gt 0 ]; then
+    echo "PASS: short-job final peak RSS is non-zero ($SHORT_PEAK KB)"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: short-job final peak RSS should be non-zero"
+    echo "$SHORT_OUT"
+    FAIL=$((FAIL + 1))
+fi
 
 # 13. Memory limit (macOS RSS limit or Linux RLIMIT_AS)
 if [ "$(uname -s)" = "Darwin" ]; then

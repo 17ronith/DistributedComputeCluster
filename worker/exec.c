@@ -85,6 +85,38 @@ static void collect_process_stats(struct running_job *job)
     }
 }
 
+/*
+ * A short-lived process may exit before the first live /proc or proc_pidinfo
+ * sample.  wait4() supplies final cumulative usage, including max RSS, so a
+ * completed job still reports useful peak-memory, fault, and CPU telemetry.
+ */
+static void collect_wait_usage(struct running_job *job, const struct rusage *usage)
+{
+    if (job == NULL || usage == NULL)
+        return;
+
+    if (usage->ru_maxrss > 0) {
+#ifdef __APPLE__
+        /* Darwin reports ru_maxrss in bytes; Linux reports it in KiB. */
+        uint64_t peak_kb = (uint64_t)usage->ru_maxrss / 1024U;
+#else
+        uint64_t peak_kb = (uint64_t)usage->ru_maxrss;
+#endif
+        if (peak_kb > job->peak_kb)
+            job->peak_kb = peak_kb;
+    }
+
+    if (usage->ru_minflt >= 0 && usage->ru_majflt >= 0)
+        job->faults = (uint64_t)usage->ru_minflt + (uint64_t)usage->ru_majflt;
+
+    uint64_t user_ms = (uint64_t)usage->ru_utime.tv_sec * 1000U +
+                       (uint64_t)usage->ru_utime.tv_usec / 1000U;
+    uint64_t system_ms = (uint64_t)usage->ru_stime.tv_sec * 1000U +
+                         (uint64_t)usage->ru_stime.tv_usec / 1000U;
+    if (user_ms + system_ms > job->cpu_ms)
+        job->cpu_ms = user_ms + system_ms;
+}
+
 
 /* Find a running job using its job ID. */
 static struct running_job *find_job(int id)
@@ -463,10 +495,12 @@ void exec_on_sigchld(void)
 {
     int status;
     pid_t pid;
+    struct rusage usage;
 
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+    while ((pid = wait4(-1, &status, WNOHANG, &usage)) > 0) {
         for (int i = 0; i < EXEC_MAX_JOBS; i++) {
             if (jobs[i].active && jobs[i].pid == pid) {
+                collect_wait_usage(&jobs[i], &usage);
                 jobs[i].child_exited = 1;
                 jobs[i].wait_status = status;
                 clock_gettime(CLOCK_MONOTONIC, &jobs[i].exit_time);
@@ -476,7 +510,7 @@ void exec_on_sigchld(void)
     }
 
     if (pid < 0 && errno != ECHILD && errno != EINTR) {
-        log_line("WORKER", "waitpid error: %s", strerror(errno));
+        log_line("WORKER", "wait4 error: %s", strerror(errno));
     }
 }
 
@@ -789,8 +823,10 @@ void exec_kill_all(void)
 
             if (!job->child_exited) {
                 int status = 0;
-                pid_t r = waitpid(job->pid, &status, WNOHANG);
+                struct rusage usage;
+                pid_t r = wait4(job->pid, &status, WNOHANG, &usage);
                 if (r == job->pid) {
+                    collect_wait_usage(job, &usage);
                     job->child_exited = 1;
                     job->wait_status = status;
                     (void)clock_gettime(CLOCK_MONOTONIC, &job->exit_time);
@@ -824,14 +860,17 @@ void exec_kill_all(void)
 
         if (!job->child_exited) {
             int status = 0;
+            struct rusage usage;
             pid_t r;
             do {
-                r = waitpid(job->pid, &status, 0);
+                r = wait4(job->pid, &status, 0, &usage);
             } while (r < 0 && errno == EINTR);
-            if (r == job->pid)
+            if (r == job->pid) {
                 job->wait_status = status;
-            else
+                collect_wait_usage(job, &usage);
+            } else {
                 job->wait_status = 0;
+            }
             job->child_exited = 1;
             (void)clock_gettime(CLOCK_MONOTONIC, &job->exit_time);
         }
