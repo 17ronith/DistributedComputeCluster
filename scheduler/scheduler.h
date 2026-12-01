@@ -47,6 +47,13 @@ struct job {
     int    stopping_on;             // worker still killing the old copy, don't go back there yet
 
     int    cron_id;                 // the cron template that spawned it, 0 = none (12)
+
+    // Checkpoints and migration (14)
+    struct buf ckpt;                // latest checkpoint the job wrote
+    unsigned   ckpt_seq;            // its number, 0 = none yet
+    long       ckpt_ms;             // when it arrived
+    int        migrating;           // MIGRATE sent, waiting for the worker to stop it
+    int        migrated_from;       // avoid this worker next time, if another qualifies
 };
 
 struct worker {
@@ -114,6 +121,13 @@ void cron_add(int peer, const struct job *tmpl, int every_s);
 void cron_tick(void);                         // main loop: inject copies that are due
 void cron_list(int peer);                     // handles a CRONS line
 void cron_cancel(int peer, int id);           // handles a CANCEL_CRON line
+
+//    ckpt.c: checkpoints and migration (section 14)
+void ckpt_store(int worker_id, const char *payload, size_t len);
+int  ckpt_send(const struct job *j, const struct worker *w);   // 1 = a checkpoint was sent
+void ckpt_status(struct conn *c, const struct job *j);
+void job_migrate(int peer, int id);           // handles a MIGRATE line
+int  migrate_done(struct job *j);             // the worker stopped it: 1 = requeued
 
 //    logs.c: "logs" and "logs -f" (section 6)   
 void logs_request(int peer, int id, int follow);

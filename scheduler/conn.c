@@ -91,8 +91,7 @@ static void handle_client_line(int i, char *line) {
     else if (strcmp(line, TXT_LOGS) == 0) logs_request(i, atoi(rest), strstr(rest, "-f") != NULL);
     else if (strcmp(line, TXT_UNFOLLOW) == 0) logs_unfollow(i, atoi(rest));
     else if (strcmp(line, TXT_CANCEL) == 0) job_cancel(i, atoi(rest));
-    else if (strcmp(line, TXT_MIGRATE) == 0)
-        line_sendf(&p->c, "%s %s is not supported yet", TXT_ERR, line);
+    else if (strcmp(line, TXT_MIGRATE) == 0) job_migrate(i, atoi(rest));
     else if (strcmp(line, TXT_CRONS) == 0) cron_list(i);
     else if (strcmp(line, TXT_CANCEL_CRON) == 0) cron_cancel(i, atoi(rest));
     else
@@ -137,8 +136,11 @@ static void handle_worker_frame(int i, uint32_t type, struct buf *pl) {
         if (pl->len == sizeof(struct msg_cache_ref))
             sched_cache_miss(p->worker_id, (const struct msg_cache_ref *)pl->data);
         break;
+    case MSG_CHECKPOINT_UP:
+        ckpt_store(p->worker_id, pl->data, pl->len);
+        break;
     default:
-        break;   // messages for later milestones (checkpoints)
+        break;
     }
 }
 

@@ -156,6 +156,7 @@ static void send_assign(struct job *j, struct worker *w) {
     a.gpu = (uint32_t)j->gpu;
     a.prio = (uint32_t)j->prio;
     a.flags = j->is_file ? JOBF_HAS_BINARY : 0;
+    if (j->ckpt_seq) a.flags |= JOBF_HAS_CHECKPOINT;
     if (j->preemptible) a.flags |= JOBF_PREEMPTIBLE;
     if (j->is_file) snprintf(a.sha1, sizeof a.sha1, "%s", j->sha1);
     snprintf(a.name, sizeof a.name, "%s", j->is_file ? base_name(j->path) : j->path);
@@ -172,7 +173,10 @@ static void fail_running(struct job *j, const char *why) {
     sched_request();
 }
 
+// After a worker is chosen: the saved checkpoint first (14), then the binary or
+// the "already cached" hint (13), then the job itself.
 static void start_job(struct job *j, struct worker *w) {
+    ckpt_send(j, w);
     if (send_program(j, w, 0) < 0) {
         snprintf(j->reason, sizeof j->reason, "Scheduler couldn't read %.150s", j->path);
         job_set_state(j, JOB_FAILED);
@@ -186,6 +190,7 @@ static void start_job(struct job *j, struct worker *w) {
     j->worker_id = w->id;
     j->attempts++;
     j->resends = 0;
+    j->migrated_from = 0;
     job_set_state(j, JOB_RUNNING);
     if (j->attempts > 1)   // a rescued job says which try this is (4C)
         send_event_to_user(j->user, "Job %d (attempt %d) RUNNING on Worker %d.", j->id, j->attempts, w->id);
@@ -287,7 +292,7 @@ static int victims_needed(const struct worker *w, const struct job *j, struct jo
     int nv = 0;
     for (int id = 1; id <= job_count(); id++) {
         struct job *r = job_get(id);
-        if (r->state == JOB_RUNNING && r->worker_id == w->id && r->preemptible)
+        if (r->state == JOB_RUNNING && r->worker_id == w->id && r->preemptible && !r->migrating)
             v[nv++] = r;
     }
     qsort(v, (size_t)nv, sizeof *v, victim_order);
@@ -372,8 +377,10 @@ static void run_pass(void) {
         const char *hash = job_hash(j);
 
         // Step 2 - workers that qualify. Step 3 - pick the best, remember the runner-up.
+        // A just-migrated job avoids the worker it left, unless only that one qualifies.
         struct worker *second;
-        struct worker *best = choose(j, hash, 0, &second);
+        struct worker *best = choose(j, hash, j->migrated_from, &second);
+        if (!best && j->migrated_from) best = choose(j, hash, 0, &second);
 
         // Step 4 is if nobody fits. A priority 1 job tries preemption first;
         // then FIFO stops here and PRIORITY tries the next job.

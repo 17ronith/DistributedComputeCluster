@@ -190,6 +190,7 @@ void job_requeue(struct job *j) {
 // Every final state goes through here: end log follows, then wake or
 // cancel whatever was waiting on this job
 void job_ended(struct job *j) {
+    buf_free(&j->ckpt);   // it will never run again
     logs_job_over(j);
     deps_job_over(j);
 }
@@ -211,6 +212,7 @@ void job_finished(int worker_id, const struct msg_job_done *d) {
         sched_request();
     }
     if (j->worker_id != worker_id || j->state != JOB_RUNNING) return;
+    if (j->migrating && !d->ok && migrate_done(j)) return;   // stopped on purpose (14)
 
     worker_release(worker_id, j);
     j->exit_code = d->exit_code;
@@ -233,6 +235,7 @@ void job_finished(int worker_id, const struct msg_job_done *d) {
 // Its worker died (4C). Try again elsewhere, unless it has used up its attempts.
 void job_rescue(struct job *j) {
     j->worker_id = 0;
+    j->migrating = 0;   // the worker died mid-migration: this is a normal rescue now
     j->rss_kb = j->faults = j->cpu_ms = 0;
 
     if (j->attempts >= OSN_RETRY_LIMIT) {
@@ -311,6 +314,7 @@ void job_status(int peer, int id) {
     if (j->group) line_sendf(c, "%s - Group: %d", TXT_LINE, j->group);
     if (j->preemptible) line_sendf(c, "%s - Preemptible: yes", TXT_LINE);
     if (j->cron_id) line_sendf(c, "%s - Spawned by: Cron %d", TXT_LINE, j->cron_id);
+    ckpt_status(c, j);
 
     // For WAITING jobs: which dependencies are still unfinished
     if (j->state == JOB_WAITING) {
