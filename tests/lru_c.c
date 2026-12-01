@@ -1,31 +1,18 @@
-/* lru_c.c - ~0.68 MB, pattern C */
+/* lru_c.c - a ~0.7 MB program for the cache LRU test (section 13).
+ * The data is initialised, so it is stored in the file itself: the binary on
+ * disk really is ~0.7 MB. Each lru_* file uses its own fill byte, so all
+ * three have different hashes. */
 #include <stdio.h>
-#include <stdlib.h>
 
-int main(void) {
-    printf("lru_c\n");
-    fflush(stdout);
+#define BLOB_SIZE (700 * 1024)
 
-    /* ~0.68 MB of initialized data with pattern C */
-    size_t size = 680 * 1024;
-    unsigned char *p = (unsigned char *)malloc(size);
-    if (!p) {
-        fprintf(stderr, "lru_c: malloc failed\n");
-        return 1;
-    }
-    /* Fill with pattern C - different byte pattern */
-    for (size_t i = 0; i < size; i++) {
-        p[i] = (unsigned char)((i * 13) % 256);
-    }
+const unsigned char lru_c_blob[BLOB_SIZE] = { [0 ... BLOB_SIZE - 1] = 'C' };
 
-    /* Touch the memory to make sure it's kept */
-    volatile unsigned char v = p[0];
-    (void)v;
-
-    /* Print address to verify content */
-    printf("lru_c allocated %zu bytes at %p\n", size, (void *)p);
-    fflush(stdout);
-
-    free(p);
+int main(int argc, char **argv) {
+    (void)argv;
+    /* Read the data so the compiler can't drop it. */
+    unsigned sum = 0;
+    for (int i = argc - 1; i < BLOB_SIZE; i += 4096) sum += lru_c_blob[i];
+    printf("lru_c (%d KB, checksum %u)\n", BLOB_SIZE / 1024, sum);
     return 0;
 }
