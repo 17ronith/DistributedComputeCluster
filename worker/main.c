@@ -129,8 +129,11 @@ __attribute__((weak)) void drain_check(void) {}
 static void on_drain(void) {
     if (draining) return;
     draining = 1;
-    log_line(TAG, "Draining initiated locally.");
-    if (connected) frame_send(&sched, MSG_DRAIN, NULL, 0);
+    log_line(TAG, "Draining initiated locally; no new jobs should be assigned.");
+    if (connected) {
+        frame_send(&sched, MSG_DRAIN, NULL, 0);
+        log_line(TAG, "Sent DRAIN notification to scheduler.");
+    }
 }
 
 static void on_sigchld(int sig) {
@@ -281,6 +284,11 @@ static int connect_to_scheduler(void) {
     frame_send(&sched, MSG_REGISTER, &r, sizeof r);
     send_inventory();   // what we already have, e.g. after a restart (13)
     connected = 1;
+    /* A drain may have been requested while discovery/connection was in progress. */
+    if (draining) {
+        frame_send(&sched, MSG_DRAIN, NULL, 0);
+        log_line(TAG, "Sent deferred DRAIN notification after connecting.");
+    }
     return 0;
 }
 

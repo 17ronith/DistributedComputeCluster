@@ -2,6 +2,7 @@
 #include "exec.h"
 #include "../common/log.h"
 #include <string.h>
+#include <strings.h>
 #include <signal.h>
 #include <errno.h>
 #include <unistd.h>
@@ -23,18 +24,22 @@ void drain_init(void (*on_drain)(void)) {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;  /* no SA_RESTART */
     if (sigaction(SIGINT, &sa, NULL) < 0) {
-        log_line("EXEC", "Could not install SIGINT handler: %s", strerror(errno));
+        log_line("WORKER", "Could not install SIGINT handler: %s", strerror(errno));
     }
 }
 
 void drain_stdin_line(const char *line) {
-    /* Trim leading whitespace */
-    while (*line == ' ' || *line == '\t') line++;
+    if (line == NULL)
+        return;
 
-    /* Accept "drain" case-insensitively, with optional trailing spaces/newlines */
-    if (strncasecmp(line, "drain", 5) == 0 &&
-        (line[5] == '\0' || line[5] == ' ' || line[5] == '\n' || line[5] == '\r')) {
-        drain_flag = 1;
+    /* Trim leading whitespace, then accept only the standalone command. */
+    while (*line == ' ' || *line == '\t') line++;
+    if (strncasecmp(line, "drain", 5) == 0) {
+        const char *tail = line + 5;
+        while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n')
+            tail++;
+        if (*tail == '\0')
+            drain_flag = 1;
     }
 
     drain_check();

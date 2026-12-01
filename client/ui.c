@@ -28,7 +28,7 @@ int ui_is_prompt_active(void)
 
 void ui_show_prompt(void)
 {
-    if (interactive_mode) {
+    if (interactive_mode && !prompt_active) {
         printf("client> ");
         fflush(stdout);
         prompt_active = 1;

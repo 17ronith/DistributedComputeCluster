@@ -14,6 +14,10 @@ struct session {
     int connected;
     int logged_in;
     int pending_request;
+    int following_job;
+    int unfollow_sent;
+    int log_raw_job;
+    size_t log_raw_remaining;
     struct timespec req_time;
 };
 
@@ -21,6 +25,7 @@ int session_init(struct session *s, const char *cli_ip, int cli_port,
                  const char *cli_user, int disc_port);
 int session_login(struct session *s, const char *user);
 int session_send(struct session *s, const char *cmd);
+int session_reconnect(struct session *s);
 void session_close(struct session *s);
 
 #endif /* SESSION_H */

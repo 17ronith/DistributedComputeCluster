@@ -99,20 +99,33 @@ int main(int argc, char *argv[])
     }
 
     int stdin_eof = 0;
+    int reconnect_needed = 0;
+    int user_requested_exit = 0;
 
+restart_session_loop:
     while (session.connected) {
         if (g_sigint) {
             g_sigint = 0;
-            printf("\n");
-            if (interactive) {
-                ui_show_prompt();
+            if (session.following_job > 0) {
+                if (!session.unfollow_sent) {
+                    line_sendf(&session.conn, "%s %d", TXT_UNFOLLOW, session.following_job);
+                    (void)conn_flush(&session.conn);
+                    session.unfollow_sent = 1;
+                }
+            } else {
+                ui_hide_prompt();
+                printf("\n");
+                if (interactive)
+                    ui_show_prompt();
             }
         }
 
         struct pollfd pfds[2];
         int nfds = 0;
+        int stdin_idx = -1;
 
-        if (!stdin_eof && !session.pending_request) {
+        if (!stdin_eof && !session.pending_request && session.following_job == 0) {
+            stdin_idx = nfds;
             pfds[nfds].fd = STDIN_FILENO;
             pfds[nfds].events = POLLIN;
             nfds++;
@@ -131,6 +144,8 @@ int main(int argc, char *argv[])
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
+            reconnect_needed = 1;
+            session.connected = 0;
             break;
         }
 
@@ -138,29 +153,30 @@ int main(int argc, char *argv[])
         if (pfds[sock_idx].revents & POLLOUT) {
             if (conn_flush(&session.conn) < 0) {
                 fprintf(stderr, "[Client] Connection write error\n");
+                reconnect_needed = 1;
+                session.connected = 0;
                 break;
             }
         }
 
         if (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR)) {
             int n = conn_fill(&session.conn);
-            char line[OSN_MAX_LINE];
-            int r;
-            while ((r = line_next(&session.conn, line, sizeof(line))) == 1) {
-                incoming_handle_line(&session, line);
-            }
-            if (r < 0) {
-                fprintf(stderr, "[Client] Protocol error (line too long)\n");
+            if (incoming_process(&session) < 0) {
+                fprintf(stderr, "[Client] Protocol error from scheduler\n");
+                reconnect_needed = 1;
+                session.connected = 0;
                 break;
             }
-            if (n < 0 && session.conn.in.len == 0) {
+            if (n < 0) {
                 printf("[Client] Connection closed by scheduler.\n");
+                reconnect_needed = 1;
+                session.connected = 0;
                 break;
             }
         }
 
         /* Check request timeout (5 seconds) */
-        if (session.pending_request) {
+        if (session.pending_request && session.following_job == 0) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             time_t el = now.tv_sec - session.req_time.tv_sec;
@@ -175,15 +191,19 @@ int main(int argc, char *argv[])
         }
 
         /* Stdin I/O */
-        if (!stdin_eof && !session.pending_request && (pfds[0].revents & POLLIN)) {
+        if (!stdin_eof && !session.pending_request && stdin_idx >= 0 &&
+            (pfds[stdin_idx].revents & POLLIN)) {
             char in_buf[4096];
             if (fgets(in_buf, sizeof(in_buf), stdin) == NULL) {
                 stdin_eof = 1;
                 if (interactive) {
                     printf("\n");
+                    user_requested_exit = 1;
                     break;
                 }
             } else {
+                /* The prompt has been consumed; replies/events may redraw it. */
+                ui_hide_prompt();
                 size_t l = strlen(in_buf);
                 while (l > 0 && (in_buf[l - 1] == '\n' || in_buf[l - 1] == '\r')) {
                     in_buf[--l] = '\0';
@@ -194,7 +214,10 @@ int main(int argc, char *argv[])
                 int cmd_rc = cmd_process(in_buf, out_cmd, sizeof(out_cmd), err_msg, sizeof(err_msg));
 
                 if (cmd_rc == 1) {
-                    session_send(&session, out_cmd);
+                    if (session_send(&session, out_cmd) < 0) {
+                        ui_error("Could not send command to scheduler");
+                        if (interactive) ui_show_prompt();
+                    }
                 } else if (cmd_rc == 0) {
                     if (interactive) {
                         ui_show_prompt();
@@ -206,6 +229,7 @@ int main(int argc, char *argv[])
                     }
                 } else if (cmd_rc == -2) {
                     /* exit / quit */
+                    user_requested_exit = 1;
                     break;
                 }
             }
@@ -225,6 +249,17 @@ int main(int argc, char *argv[])
                 break;
             }
         }
+    }
+
+    if (reconnect_needed && !user_requested_exit && (interactive || !stdin_eof)) {
+        ui_info("Scheduler connection lost; reconnecting and logging in again...");
+        while (session_reconnect(&session) < 0) {
+            sleep(2);
+        }
+        ui_info("Reconnected. Previous log-follow session, if any, has ended.");
+        reconnect_needed = 0;
+        if (interactive) ui_show_prompt();
+        goto restart_session_loop;
     }
 
     session_close(&session);

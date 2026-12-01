@@ -78,6 +78,10 @@ static void print_help(void)
     printf("           -every S     (recurring interval in seconds)\n");
     printf("  status <job_id>\n");
     printf("  cancel <job_id>\n");
+    printf("  logs <job_id> [-f]\n");
+    printf("  migrate <job_id>\n");
+    printf("  crons\n");
+    printf("  cancel-cron <cron_id>\n");
     printf("  help\n");
     printf("  exit / quit\n");
     fflush(stdout);
@@ -128,6 +132,10 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     }
 
     if (strcmp(verb, "nodes") == 0) {
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: nodes");
+            return -1;
+        }
         snprintf(out_cmd, out_cap, "NODES");
         return 1;
     }
@@ -135,8 +143,8 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     if (strcmp(verb, "status") == 0) {
         char *id_str = strtok_r(NULL, " \t", &saveptr);
         int id;
-        if (!parse_pos_int(id_str, &id)) {
-            snprintf(err_msg, err_cap, "Invalid job ID for status");
+        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: status <job_id>");
             return -1;
         }
         snprintf(out_cmd, out_cap, "STATUS %d", id);
@@ -146,11 +154,62 @@ int cmd_process(const char *input_line, char *out_cmd, size_t out_cap,
     if (strcmp(verb, "cancel") == 0) {
         char *id_str = strtok_r(NULL, " \t", &saveptr);
         int id;
-        if (!parse_pos_int(id_str, &id)) {
-            snprintf(err_msg, err_cap, "Invalid job ID for cancel");
+        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: cancel <job_id>");
             return -1;
         }
         snprintf(out_cmd, out_cap, "CANCEL %d", id);
+        return 1;
+    }
+
+    if (strcmp(verb, "logs") == 0) {
+        char *id_str = strtok_r(NULL, " \t", &saveptr);
+        char *mode = strtok_r(NULL, " \t", &saveptr);
+        int id;
+        if (!parse_pos_int(id_str, &id)) {
+            snprintf(err_msg, err_cap, "Usage: logs <job_id> [-f]");
+            return -1;
+        }
+        if (mode != NULL && strcmp(mode, "-f") != 0) {
+            snprintf(err_msg, err_cap, "The only logs option is -f");
+            return -1;
+        }
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: logs <job_id> [-f]");
+            return -1;
+        }
+        snprintf(out_cmd, out_cap, mode ? "LOGS %d -f" : "LOGS %d", id);
+        return 1;
+    }
+
+    if (strcmp(verb, "migrate") == 0) {
+        char *id_str = strtok_r(NULL, " \t", &saveptr);
+        int id;
+        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: migrate <job_id>");
+            return -1;
+        }
+        snprintf(out_cmd, out_cap, "MIGRATE %d", id);
+        return 1;
+    }
+
+    if (strcmp(verb, "crons") == 0) {
+        if (strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: crons");
+            return -1;
+        }
+        snprintf(out_cmd, out_cap, "CRONS");
+        return 1;
+    }
+
+    if (strcmp(verb, "cancel-cron") == 0) {
+        char *id_str = strtok_r(NULL, " \t", &saveptr);
+        int id;
+        if (!parse_pos_int(id_str, &id) || strtok_r(NULL, " \t", &saveptr) != NULL) {
+            snprintf(err_msg, err_cap, "Usage: cancel-cron <cron_id>");
+            return -1;
+        }
+        snprintf(out_cmd, out_cap, "CANCEL_CRON %d", id);
         return 1;
     }
 
