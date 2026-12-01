@@ -161,9 +161,69 @@ int session_send(struct session *s, const char *cmd)
     if (s == NULL || !s->connected) return -1;
 
     line_sendf(&s->conn, "%s", cmd);
-    conn_flush(&s->conn);
+    /* A nonblocking flush may leave bytes queued; the main poll loop drains them. */
+    if (conn_flush(&s->conn) < 0)
+        return -1;
     s->pending_request = 1;
+    s->log_raw_remaining = 0;
+    if (strncmp(cmd, "LOGS ", 5) == 0) {
+        int id = 0;
+        char mode[16] = "";
+        if (sscanf(cmd + 5, "%d %15s", &id, mode) >= 1 &&
+            id > 0 && strcmp(mode, "-f") == 0) {
+            s->following_job = id;
+            s->unfollow_sent = 0;
+        } else {
+            s->following_job = 0;
+            s->unfollow_sent = 0;
+        }
+    } else {
+        s->following_job = 0;
+        s->unfollow_sent = 0;
+    }
     clock_gettime(CLOCK_MONOTONIC, &s->req_time);
+    return 0;
+}
+
+
+int session_reconnect(struct session *s)
+{
+    if (s == NULL || s->user[0] == '\0')
+        return -1;
+
+    char username[sizeof s->user];
+    snprintf(username, sizeof username, "%s", s->user);
+
+    if (s->conn.fd >= 0)
+        conn_close(&s->conn);
+    s->connected = 0;
+    s->logged_in = 0;
+    s->pending_request = 0;
+    s->following_job = 0;
+    s->unfollow_sent = 0;
+    s->log_raw_job = 0;
+    s->log_raw_remaining = 0;
+
+    char discovered_ip[sizeof s->host] = "";
+    uint16_t discovered_port = 0;
+    if (discover((uint16_t)s->disc_port, discovered_ip,
+                 sizeof discovered_ip, &discovered_port) == 0) {
+        snprintf(s->host, sizeof s->host, "%s", discovered_ip);
+        s->port = discovered_port;
+    }
+
+    int fd = tcp_connect(s->host, s->port);
+    if (fd < 0 || set_nonblock(fd) < 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+
+    conn_init(&s->conn, fd);
+    s->connected = 1;
+    if (session_login(s, username) < 0) {
+        session_close(s);
+        return -1;
+    }
     return 0;
 }
 

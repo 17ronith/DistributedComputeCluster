@@ -129,8 +129,11 @@ static void on_done(int id, int ok, int exit_code, int sig, unsigned long peak_k
 static void on_drain(void) {
     if (draining) return;
     draining = 1;
-    log_line(TAG, "Draining initiated locally.");
-    if (connected) frame_send(&sched, MSG_DRAIN, NULL, 0);
+    log_line(TAG, "Draining initiated locally; no new jobs should be assigned.");
+    if (connected) {
+        frame_send(&sched, MSG_DRAIN, NULL, 0);
+        log_line(TAG, "Sent DRAIN notification to scheduler.");
+    }
 }
 
 static void on_sigchld(int sig) {
@@ -253,6 +256,11 @@ static int connect_to_scheduler(void) {
     struct msg_register r = { (uint32_t)cores, (uint32_t)ram_mb, (uint32_t)gpu };
     frame_send(&sched, MSG_REGISTER, &r, sizeof r);
     connected = 1;
+    /* A drain may have been requested while discovery/connection was in progress. */
+    if (draining) {
+        frame_send(&sched, MSG_DRAIN, NULL, 0);
+        log_line(TAG, "Sent deferred DRAIN notification after connecting.");
+    }
     return 0;
 }
 
