@@ -3,12 +3,12 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // A heartbeat counts as missed this long after it was due. Without this
-
-#define HEARTBEAT_GRACE_MS 500 
 // margin, normal network delay would flip workers to SUSPECTED and back.
+#define HEARTBEAT_GRACE_MS 500
 
 static struct worker workers[MAX_WORKERS];
 static int nworkers;
@@ -64,6 +64,7 @@ void worker_register(int peer, const struct msg_register *r) {
         return;
     }
 
+    free(w->cached);   // a reused slot: forget the dead worker's cache list
     memset(w, 0, sizeof *w);
     w->id = next_id++;
     w->peer = peer;
@@ -80,6 +81,51 @@ void worker_register(int peer, const struct msg_register *r) {
     frame_send(&g_peers[peer].c, MSG_REGISTER_ACK, &ack, sizeof ack);
     sched_request();
 }
+
+int worker_has(const struct worker *w, const char *sha1) {
+    if (!sha1 || !sha1[0]) return 0;
+    for (int k = 0; k < w->ncached; k++)
+        if (strcmp(w->cached[k].hex, sha1) == 0) return 1;
+    return 0;
+}
+
+void worker_add_hash(struct worker *w, const char *sha1) {
+    if (!sha1[0] || worker_has(w, sha1)) return;
+    if (w->ncached == w->cached_cap) {
+        w->cached_cap = w->cached_cap ? w->cached_cap * 2 : 16;
+        w->cached = realloc(w->cached, (size_t)w->cached_cap * sizeof *w->cached);
+        if (!w->cached) { perror("realloc"); abort(); }
+    }
+    memset(&w->cached[w->ncached], 0, sizeof w->cached[0]);
+    snprintf(w->cached[w->ncached].hex, sizeof w->cached[0].hex, "%s", sha1);
+    w->ncached++;
+}
+
+void worker_drop_hash(struct worker *w, const char *sha1) {
+    for (int k = 0; k < w->ncached; k++)
+        if (strcmp(w->cached[k].hex, sha1) == 0) {
+            w->cached[k] = w->cached[--w->ncached];
+            return;
+        }
+}
+
+// The worker's full list: on connect, and after it evicts something.
+void worker_inventory(int id, const char *payload, size_t len) {
+    struct worker *w = worker_get(id);
+    if (!w || len < sizeof(struct msg_inventory)) return;
+    const struct msg_inventory *inv = (const void *)payload;
+    if (len < sizeof *inv + (size_t)inv->count * sizeof(struct sha1_hex)) return;
+
+    const struct sha1_hex *list = (const void *)(payload + sizeof *inv);
+    w->ncached = 0;
+    for (uint32_t k = 0; k < inv->count; k++) {
+        char hex[OSN_SHA1_HEX];
+        snprintf(hex, sizeof hex, "%.*s", OSN_SHA1_HEX - 1, list[k].hex);
+        worker_add_hash(w, hex);
+    }
+    log_line("SCHEDULER", "Worker %d has %d program(s) cached", w->id, w->ncached);
+}
+
 
 void worker_reserve(int id, const struct job *j) {
     struct worker *w = worker_get(id);
@@ -152,6 +198,7 @@ static void declare_dead(struct worker *w, const char *why) {
 }
 
 // The worker's connection closed. Unless it was a finished drain, we don't
+// decide anything here: the missed-heartbeat timer does (SUSPECTED, then DEAD).
 void worker_lost(int id) {
     struct worker *w = worker_get(id);
     if (!w || w->state == WORKER_DEAD) return;

@@ -1,5 +1,6 @@
 #include "scheduler.h"
 #include "log.h"
+#include "sha1.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -7,6 +8,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#define MAX_RESENDS 3   // cache misses in a row before we give up on a job
 
 static int  requested;
 static long last_pass_ms;
@@ -31,15 +34,54 @@ static int compare_jobs(const void *a, const void *b) {
 }
 
 static int fits(const struct worker *w, const struct job *j) {
+    // peer >= 0: its connection is still open (it may have just closed and
+    // not been declared DEAD yet).
     return w->state == WORKER_ALIVE && w->peer >= 0 && w->free_cores >= j->cores &&
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
-// Step 3 (4D): lower CPU load wins, then fewer jobs, then the older worker.
-static int better(const struct worker *a, const struct worker *b) {
+// The job's program hash, or NULL for a PATH command or an unreadable file Hashing a big file every pass would be slow, so we only redo it when the file's size or modification time changes.
+static const char *job_hash(struct job *j) {
+    if (!j->is_file) return NULL;
+    struct stat st;
+    if (stat(j->path, &st) != 0) { j->sha1[0] = '\0'; return NULL; }
+    if (j->sha1[0] && j->hash_mtime == (long long)st.st_mtime && j->hash_size == (long long)st.st_size)
+        return j->sha1;
+    if (sha1_file(j->path, j->sha1) != 0) { j->sha1[0] = '\0'; return NULL; }
+    j->hash_mtime = (long long)st.st_mtime;
+    j->hash_size = (long long)st.st_size;
+    return j->sha1;
+}
+
+// Step 3: idle > program cached > lowest CPU (4D) > fewest jobs > older worker.
+static int better(const struct worker *a, const struct worker *b, const char *hash) {
+    int ia = a->njobs == 0, ib = b->njobs == 0;
+    if (ia != ib) return ia;
+    int ca = worker_has(a, hash), cb = worker_has(b, hash);
+    if (ca != cb) return ca;
     if (a->cpu_load != b->cpu_load) return a->cpu_load < b->cpu_load;
     if (a->njobs != b->njobs) return a->njobs < b->njobs;
     return a->id < b->id;
+}
+
+// Log why the winner won, in the spec's words.
+static void log_choice(const struct job *j, const struct worker *best,
+                       const struct worker *second, const char *hash) {
+    if (!second) {
+        log_line("SCHEDULER", "Job %d -> Worker %d (only worker with enough free resources)", j->id, best->id);
+        return;
+    }
+    int ib = best->njobs == 0, is = second->njobs == 0;
+    char why[128];
+    if (ib != is)
+        snprintf(why, sizeof why, "idle vs busy");
+    else if (worker_has(best, hash) != worker_has(second, hash))
+        snprintf(why, sizeof why, "binary cached vs not cached, both %s", ib ? "idle" : "busy");
+    else if (best->cpu_load != second->cpu_load)
+        snprintf(why, sizeof why, "CPU %u%% vs %u%%", best->cpu_load, second->cpu_load);
+    else
+        snprintf(why, sizeof why, "same CPU %u%%, %d vs %d jobs", best->cpu_load, best->njobs, second->njobs);
+    log_line("SCHEDULER", "Job %d -> Worker %d (chosen over %d: %s)", j->id, best->id, second->id, why);
 }
 
 static const char *base_name(const char *path) {
@@ -47,15 +89,16 @@ static const char *base_name(const char *path) {
     return s ? s + 1 : path;
 }
 
-// Send the program file in 64 KB pieces. 0 = sent, -1 = couldn't read it.
-static int send_file(struct conn *c, const struct job *j) {
+// Send the whole file in 64 KB pieces. 0 = sent, -1 = couldn't read it.
+static int send_file(struct conn *c, const struct job *j, const char *hash) {
     int fd = open(j->path, O_RDONLY);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) < 0) { close(fd); return -1; }
 
     struct msg_file_begin fb;
-    memset(&fb, 0, sizeof fb);   // sha1 stays empty until caching (section 13)
+    memset(&fb, 0, sizeof fb);
+    snprintf(fb.sha1, sizeof fb.sha1, "%s", hash);
     snprintf(fb.name, sizeof fb.name, "%s", base_name(j->path));
     fb.size = (uint64_t)st.st_size;
     frame_send(c, MSG_FILE_BEGIN, &fb, sizeof fb);
@@ -68,21 +111,37 @@ static int send_file(struct conn *c, const struct job *j) {
 
     struct sha1_hex end;
     memset(&end, 0, sizeof end);
+    snprintf(end.hex, sizeof end.hex, "%s", hash);
     frame_send(c, MSG_FILE_END, &end, sizeof end);
     return n < 0 ? -1 : 0;
 }
 
-static void start_job(struct job *j, struct worker *w) {
+// Get the program to the worker: the whole file the first time (or when
+// force is set), otherwise a tiny "you already have it". 0 = done, -1 = failed.
+static int send_program(struct job *j, struct worker *w, int force) {
+    if (!j->is_file) return 0;   // a PATH command like ls: nothing to send
     struct conn *c = &g_peers[w->peer].c;
+    const char *hash = job_hash(j);
+    if (!hash) return -1;
 
-    if (j->is_file && send_file(c, j) < 0) {
-        snprintf(j->reason, sizeof j->reason, "Scheduler couldn't read %.150s", j->path);
-        job_set_state(j, JOB_FAILED);
-        send_event_to_user(j->user, "Job %d FAILED. Reason: %s.", j->id, j->reason);
-        job_ended(j);   // cancels anything waiting on it
-        return;
+    if (!force && worker_has(w, hash)) {
+        struct msg_cache_ref hint;
+        memset(&hint, 0, sizeof hint);
+        hint.job_id = j->id;
+        snprintf(hint.sha1, sizeof hint.sha1, "%s", hash);
+        frame_send(c, MSG_CACHED_HINT, &hint, sizeof hint);
+        log_line("SCHEDULER", "Job %d: %s already cached (sha1 %.4s...) on Worker %d, not sending",
+                 j->id, j->path, hash, w->id);
+        return 0;
     }
+    if (send_file(c, j, hash) < 0) return -1;
+    log_line("SCHEDULER", "Job %d: sent %s (%lld bytes, sha1 %.4s...) -> Worker %d",
+             j->id, j->path, j->hash_size, hash, w->id);
+    worker_add_hash(w, hash);
+    return 0;
+}
 
+static void send_assign(struct job *j, struct worker *w) {
     struct msg_assign_job a;
     memset(&a, 0, sizeof a);
     a.job_id = j->id;
@@ -92,24 +151,68 @@ static void start_job(struct job *j, struct worker *w) {
     a.gpu = (uint32_t)j->gpu;
     a.prio = (uint32_t)j->prio;
     a.flags = j->is_file ? JOBF_HAS_BINARY : 0;
+    if (j->is_file) snprintf(a.sha1, sizeof a.sha1, "%s", j->sha1);
     snprintf(a.name, sizeof a.name, "%s", j->is_file ? base_name(j->path) : j->path);
-    frame_send(c, MSG_ASSIGN_JOB, &a, sizeof a);
+    frame_send(&g_peers[w->peer].c, MSG_ASSIGN_JOB, &a, sizeof a);
+}
+
+// A job that had already been given to a worker can't go ahead after all.
+static void fail_running(struct job *j, const char *why) {
+    worker_release(j->worker_id, j);
+    snprintf(j->reason, sizeof j->reason, "%s", why);
+    job_set_state(j, JOB_FAILED);
+    send_event_to_user(j->user, "Job %d FAILED. Reason: %s.", j->id, j->reason);
+    job_ended(j);
+    sched_request();
+}
+
+static void start_job(struct job *j, struct worker *w) {
+    if (send_program(j, w, 0) < 0) {
+        snprintf(j->reason, sizeof j->reason, "Scheduler couldn't read %.150s", j->path);
+        job_set_state(j, JOB_FAILED);
+        send_event_to_user(j->user, "Job %d FAILED. Reason: %s.", j->id, j->reason);
+        job_ended(j);   // cancels anything waiting on it
+        return;
+    }
+    send_assign(j, w);
 
     worker_reserve(w->id, j);
     j->worker_id = w->id;
     j->attempts++;
+    j->resends = 0;
     job_set_state(j, JOB_RUNNING);
-        if (j->attempts > 1)   
+    if (j->attempts > 1)   // a rescued job says which try this is (4C)
         send_event_to_user(j->user, "Job %d (attempt %d) RUNNING on Worker %d.", j->id, j->attempts, w->id);
     else
         send_event_to_user(j->user, "Job %d RUNNING on Worker %d.", j->id, w->id);
+}
 
+// The worker said it doesn't have a file we thought it had (deleted or evicted). Forget that, send the whole file, and assign the job again. This doesn't count as a failed attempt
+void sched_cache_miss(int worker_id, const struct msg_cache_ref *m) {
+    struct worker *w = worker_get(worker_id);
+    struct job *j = job_get(m->job_id);
+    if (!w || w->peer < 0 || !j || j->state != JOB_RUNNING || j->worker_id != worker_id) return;
+
+    char hash[OSN_SHA1_HEX];
+    snprintf(hash, sizeof hash, "%.*s", OSN_SHA1_HEX - 1, m->sha1);
+    worker_drop_hash(w, hash);
+    log_line("SCHEDULER", "Job %d: Worker %d no longer has %s (sha1 %.4s...), sending it again",
+             j->id, worker_id, j->path, hash);
+
+    if (++j->resends > MAX_RESENDS) { fail_running(j, "Program file transfer kept failing"); return; }
+    if (send_program(j, w, 1) < 0) {
+        char why[OSN_MAX_REASON];
+        snprintf(why, sizeof why, "Scheduler couldn't read %.150s", j->path);
+        fail_running(j, why);
+        return;
+    }
+    send_assign(j, w);
 }
 
 static void run_pass(void) {
     pass_now = now_ms();
 
-    // Step 1: the QUEUED jobs, in order.
+    // Step 1: the QUEUED jobs, in order
     int n = 0, total = job_count();
     struct job **order = malloc((size_t)(total ? total : 1) * sizeof *order);
     if (!order) return;
@@ -121,31 +224,23 @@ static void run_pass(void) {
 
     for (int k = 0; k < n; k++) {
         struct job *j = order[k];
+        const char *hash = job_hash(j);
 
-        // Step 2: workers that qualify. Step 3: pick the best, remember the runner-up.
+        // Step 2: workers that qualify. Step 3: pick the best, remember the runner-up
         struct worker *best = NULL, *second = NULL;
         for (int i = 0; worker_at(i); i++) {
             struct worker *w = worker_at(i);
             if (!fits(w, j)) continue;
-            if (!best || better(w, best)) { second = best; best = w; }
-            else if (!second || better(w, second)) second = w;
+            if (!best || better(w, best, hash)) { second = best; best = w; }
+            else if (!second || better(w, second, hash)) second = w;
         }
 
-        // Step 4: nobody fits. FIFO stops here; PRIORITY tries the next job.
+        // Step 4: nobody fits. FIFO stops here; PRIORITY tries the next job
         if (!best) {
             if (g_algo == ALGO_FIFO) break;
             continue;
         }
-
-        if (second && best->cpu_load != second->cpu_load)
-            log_line("SCHEDULER", "Job %d -> Worker %d (chosen over %d: CPU %u%% vs %u%%)",
-                     j->id, best->id, second->id, best->cpu_load, second->cpu_load);
-        else if (second)
-            log_line("SCHEDULER", "Job %d -> Worker %d (chosen over %d: same CPU %u%%, %d vs %d jobs)",
-                     j->id, best->id, second->id, best->cpu_load, best->njobs, second->njobs);
-        else
-            log_line("SCHEDULER", "Job %d -> Worker %d (only worker with enough free resources)",
-                     j->id, best->id);
+        log_choice(j, best, second, hash);
         start_job(j, best);
     }
     free(order);

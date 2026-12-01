@@ -33,6 +33,11 @@ struct job {
     int    group;                   // 0 = no group
     int   *deps;                    // job IDs it waits for, fixed at submit
     int    ndeps;
+
+    // The program's hash, remembered until the file changes (13)
+    char      sha1[OSN_SHA1_HEX];   // "" = not worked out yet, or unreadable
+    long long hash_mtime, hash_size;
+    int       resends;              // full resends after a cache miss, this attempt
 };
 
 struct worker {
@@ -44,6 +49,10 @@ struct worker {
     int    njobs;
     uint32_t cpu_load;              // 0-100, from heartbeats
     long   last_hb_ms;
+
+    // Program hashes this worker has cached (13)
+    struct sha1_hex *cached;
+    int    ncached, cached_cap;
 };
 
 enum peer_kind { PEER_NEW, PEER_CLIENT, PEER_WORKER };
@@ -58,7 +67,7 @@ struct peer {
     int    following;                    // clients: job ID in "logs -f", 0 if none
 };
 
-//   shared state (defined in main.c)  
+//    shared state (defined in main.c)   
 extern enum algo   g_algo;
 extern struct peer g_peers[MAX_PEERS];
 
@@ -68,14 +77,14 @@ static inline long now_ms(void) {
     return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
 }
 
-//   conn.c: connections and messages  
+// conn.c: connections and messages
 void peer_accept(int listen_fd);
 void peer_readable(int i);
 void peer_close(int i);
 void send_event_to_user(const char *user, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 
-//   jobs.c: the job table  
+// jobs.c: the job table
 struct job *job_get(int id);
 int  job_count(void);                         // highest job id so far
 int  jobs_queued(void);                       // how many are QUEUED right now
@@ -89,18 +98,18 @@ void job_rescue(struct job *j);               // its worker died: RUNNING -> LOS
 void job_cancel(int peer, int id);            // handles a CANCEL line
 void job_status(int peer, int id);            // handles a STATUS line
 
-//    logs.c: "logs" and "logs -f" (section 6)  
+//    logs.c: "logs" and "logs -f" (section 6)   
 void logs_request(int peer, int id, int follow);
 void logs_unfollow(int peer, int id);
 void logs_new_output(const struct job *j, const char *data, size_t n);
 void logs_job_over(const struct job *j);      // ends everyone's follow with a footer
 
-//   deps.c: dependencies and groups (section 8)  
+//    deps.c: dependencies and groups (section 8)   
 int  deps_parse(const char *list, int **out, char *err, size_t errlen);
 void deps_after_submit(struct job *j);        // its dependencies may already be done
 void deps_job_over(const struct job *done);   // wake or cancel jobs waiting on it
 
-//   workers.c: the worker table  
+//    workers.c: the worker table   
 struct worker *worker_get(int id);
 struct worker *worker_at(int index);          // for loops: NULL past the end
 void worker_register(int peer, const struct msg_register *r);
@@ -110,9 +119,15 @@ void worker_heartbeat(int id, const char *payload, size_t len);
 void worker_drain(int id);
 void worker_lost(int id);                     // its connection closed
 void workers_check(void);                     // missed heartbeats (main loop)
+int  worker_has(const struct worker *w, const char *sha1);   // cached there? (13)
+void worker_add_hash(struct worker *w, const char *sha1);
+void worker_drop_hash(struct worker *w, const char *sha1);
+void worker_inventory(int id, const char *payload, size_t len);
 void worker_nodes(int peer);                  // handles a NODES line
 
+//    scheduler.c: deciding where jobs run   
 void sched_request(void);                     // "something changed, try soon"
 void sched_maybe_run(void);                   // runs a pass if needed (main loop)
+void sched_cache_miss(int worker_id, const struct msg_cache_ref *m);   // resend the file (13)
 
 #endif 

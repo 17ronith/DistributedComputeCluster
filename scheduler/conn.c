@@ -129,8 +129,15 @@ static void handle_worker_frame(int i, uint32_t type, struct buf *pl) {
     case MSG_DRAIN:
         worker_drain(p->worker_id);
         break;
+    case MSG_CACHE_INVENTORY:
+        worker_inventory(p->worker_id, pl->data, pl->len);
+        break;
+    case MSG_CACHE_MISS:
+        if (pl->len == sizeof(struct msg_cache_ref))
+            sched_cache_miss(p->worker_id, (const struct msg_cache_ref *)pl->data);
+        break;
     default:
-        break;   // messages for later milestones (caching, checkpoints)
+        break;   // messages for later milestones (checkpoints)
     }
 }
 

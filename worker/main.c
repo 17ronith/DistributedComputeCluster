@@ -1,5 +1,6 @@
 #define _DEFAULT_SOURCE   // getloadavg()
 #include "exec.h"
+#include "cache.h"
 #include "transfer.h"
 #include "log.h"
 #include "net.h"
@@ -27,10 +28,6 @@ static int  fallback_port;
 static struct conn sched;        // our connection to the scheduler
 static int  connected, worker_id, draining;
 static int  sigchld_pipe[2];
-
-// Which received program file belongs to which running job, so we can
-
-static struct { int job_id; char path[256]; } binaries[MAX_RUNNING];
 
 static long now_ms(void) {
     struct timespec t;
@@ -65,7 +62,7 @@ static void parse_args(int argc, char **argv) {
     cores = ram_mb = -1;
     for (; k < argc; k += 2) {
         if (k + 1 >= argc) usage();
-        int ok;
+        int ok = 0;
         if (strcmp(argv[k], "-cores") == 0) ok = to_int(argv[k + 1], &cores);
         else if (strcmp(argv[k], "-ram") == 0) ok = to_int(argv[k + 1], &ram_mb);
         else if (strcmp(argv[k], "-gpu") == 0) ok = to_int(argv[k + 1], &gpu);
@@ -91,6 +88,9 @@ static void clamp_capacity(void) {
     if (machine_cores < 1) machine_cores = cores;
 }
 
+//               =====
+// Talking to the job runner
+//                       =
 
 static void on_output(int id, const char *buf, size_t n) {
     if (!connected) return;
@@ -108,11 +108,7 @@ static void on_done(int id, int ok, int exit_code, int sig, unsigned long peak_k
     if (ok) log_line(TAG, "Job %d COMPLETED", id);
     else log_line(TAG, "Job %d FAILED: %s", id, reason);
 
-    for (int k = 0; k < MAX_RUNNING; k++)
-        if (binaries[k].job_id == id) {
-            unlink(binaries[k].path);
-            binaries[k].job_id = 0;
-        }
+    cache_release(id);   // its program may be evicted again from now on
 
     if (!connected) return;
     struct msg_job_done d;
@@ -125,6 +121,10 @@ static void on_done(int id, int ok, int exit_code, int sig, unsigned long peak_k
     snprintf(d.reason, sizeof d.reason, "%s", reason ? reason : "");
     frame_send(&sched, MSG_JOB_DONE, &d, sizeof d);
 }
+// this is just so the worker still builds and runs Milestone 1 without it. "weak" means hers
+__attribute__((weak)) void drain_init(void (*cb)(void)) { (void)cb; }
+__attribute__((weak)) void drain_stdin_line(const char *line) { (void)line; }
+__attribute__((weak)) void drain_check(void) {}
 
 static void on_drain(void) {
     if (draining) return;
@@ -142,7 +142,17 @@ static void on_sigchld(int sig) {
 }
 
 
-static char received_file[256];   // the last program file that arrived
+
+// The file currently arriving (between FILE_BEGIN and FILE_END).
+static char incoming_sha1[OSN_SHA1_HEX], incoming_name[OSN_MAX_NAME];
+
+// Tell the scheduler every hash we hold (13): on connect and after evicting.
+static void send_inventory(void) {
+    static struct sha1_hex list[1024];
+    int n = cache_list(list, 1024);
+    struct msg_inventory inv = { (uint32_t)n };
+    frame_send2(&sched, MSG_CACHE_INVENTORY, &inv, sizeof inv, list, (uint32_t)(n * sizeof list[0]));
+}
 
 static void assign_job(const struct msg_assign_job *a) {
     char name[OSN_MAX_NAME];
@@ -160,20 +170,25 @@ static void assign_job(const struct msg_assign_job *a) {
     s.prio = (int)a->prio;
 
     if (a->flags & JOBF_HAS_BINARY) {
-        if (!received_file[0]) {
-            on_done(a->job_id, 0, -1, 0, 0, "Program file never arrived");
+        char sha1[OSN_SHA1_HEX];
+        snprintf(sha1, sizeof sha1, "%.*s", OSN_SHA1_HEX - 1, a->sha1);
+        const char *path = cache_find(sha1);
+        if (!path) {
+            // Not here (deleted, or evicted): ask for the full file. The
+            // scheduler resends it with ASSIGN_JOB, and the job starts then.
+            log_line(TAG, "Job %d: program %s (sha1 %.8s...) not in cache, asking for it",
+                     a->job_id, name, sha1);
+            struct msg_cache_ref miss;
+            memset(&miss, 0, sizeof miss);
+            miss.job_id = a->job_id;
+            snprintf(miss.sha1, sizeof miss.sha1, "%s", sha1);
+            frame_send(&sched, MSG_CACHE_MISS, &miss, sizeof miss);
             return;
         }
-        s.binary_path = received_file;
-        for (int k = 0; k < MAX_RUNNING; k++)
-            if (!binaries[k].job_id) {
-                binaries[k].job_id = a->job_id;
-                snprintf(binaries[k].path, sizeof binaries[k].path, "%s", received_file);
-                break;
-            }
+        s.binary_path = path;
+        cache_use(a->job_id, sha1);   // protects it from eviction, counts as "used"
     }
     exec_start(&s);       // reports failures through on_done itself
-    received_file[0] = '\0';
 }
 
 static void handle_frame(uint32_t type, struct buf *pl) {
@@ -188,19 +203,31 @@ static void handle_frame(uint32_t type, struct buf *pl) {
         }
         break;
     case MSG_FILE_BEGIN:
-        if (pl->len == sizeof(struct msg_file_begin) &&
-            transfer_begin((const struct msg_file_begin *)pl->data) < 0)
-            log_line(TAG, "Could not save incoming program file");
+        if (pl->len == sizeof(struct msg_file_begin)) {
+            const struct msg_file_begin *fb = (const void *)pl->data;
+            snprintf(incoming_sha1, sizeof incoming_sha1, "%.*s", OSN_SHA1_HEX - 1, fb->sha1);
+            snprintf(incoming_name, sizeof incoming_name, "%.*s", (int)sizeof fb->name, fb->name);
+            if (transfer_begin(fb) < 0) log_line(TAG, "Could not save incoming program file");
+        }
         break;
     case MSG_FILE_CHUNK:
         transfer_chunk(pl->data, pl->len);
         break;
     case MSG_FILE_END: {
-        const char *p = transfer_end();
-        snprintf(received_file, sizeof received_file, "%s", p ? p : "");
-        if (!p) log_line(TAG, "Program file transfer failed");
+        const char *tmp = transfer_end();
+        int evicted = 0;
+        if (!tmp) { log_line(TAG, "Program file transfer failed"); break; }
+        if (cache_add(tmp, incoming_sha1, incoming_name, &evicted))
+            log_line(TAG, "Cached %s (sha1 %.8s...)", incoming_name, incoming_sha1);
+        if (evicted) send_inventory();   // so it never hints a file we've deleted
         break;
     }
+    case MSG_CACHED_HINT:
+        if (pl->len == sizeof(struct msg_cache_ref)) {
+            const struct msg_cache_ref *h = (const void *)pl->data;
+            log_line(TAG, "Job %d: using cached program (sha1 %.8s...)", h->job_id, h->sha1);
+        }
+        break;
     case MSG_ASSIGN_JOB:
         if (pl->len == sizeof(struct msg_assign_job))
             assign_job((const struct msg_assign_job *)pl->data);
@@ -225,7 +252,7 @@ static void send_heartbeat(void) {
     struct msg_heartbeat hb = { (uint32_t)(pct > 100 ? 100 : pct), (uint32_t)n };
     frame_send2(&sched, MSG_HEARTBEAT, &hb, sizeof hb, t, (uint32_t)(n * sizeof t[0]));
 }
-
+// Discovery first, then the fallback address. Exits if neither exists.
 static int connect_to_scheduler(void) {
     char ip[64];
     uint16_t port;
@@ -252,6 +279,7 @@ static int connect_to_scheduler(void) {
     line_sendf(&sched, "%s", TXT_WORKER_HELLO);
     struct msg_register r = { (uint32_t)cores, (uint32_t)ram_mb, (uint32_t)gpu };
     frame_send(&sched, MSG_REGISTER, &r, sizeof r);
+    send_inventory();   // what we already have, e.g. after a restart (13)
     connected = 1;
     return 0;
 }
@@ -283,7 +311,7 @@ static void read_stdin(int *stdin_open) {
     }
 }
 
-// One connection's lifetime. Returns when the connection drops
+// One connection's lifetime. Returns when the connection drops.
 static void run_session(void) {
     int stdin_open = 1;
     long last_tick = 0, last_hb = now_ms();
@@ -326,7 +354,7 @@ static void run_session(void) {
 
         if (connected && conn_pending(&sched) && conn_flush(&sched) < 0) connected = 0;
 
-        // Draining: once every job has finished and been reported, leave
+        // Draining: once every job has finished and been reported, leave.
         if (draining && exec_active_count() == 0 && !conn_pending(&sched)) {
             log_line(TAG, "Drain complete (0 active jobs). Exiting gracefully.");
             conn_close(&sched);
@@ -342,9 +370,10 @@ int main(int argc, char **argv) {
     net_init();
     setvbuf(stdout, NULL, _IOLBF, 0);
     clamp_capacity();
+    cache_init();
 
-    // Self-pipe: the SIGCHLD handler writes a byte here to wake the loop
-    // Close-on-exec so jobs don't inherit it
+    // Self-pipe: the SIGCHLD handler writes a byte here to wake the loop.
+    // Close-on-exec so jobs don't inherit it.
     if (pipe(sigchld_pipe) < 0) { perror("pipe"); return 1; }
     for (int k = 0; k < 2; k++) {
         fcntl(sigchld_pipe[k], F_SETFL, O_NONBLOCK);
