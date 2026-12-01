@@ -33,10 +33,15 @@ static int compare_jobs(const void *a, const void *b) {
     return x->id - y->id;   // lower ID = submitted earlier
 }
 
+// Could this worker take j at all? peer >= 0: its connection is still open (it
+// may have just closed and not been declared DEAD yet). stopping_on: it is
+// still killing a preempted copy of j, and two copies can't share /tmp/osn_job_<id>.
+static int usable(const struct worker *w, const struct job *j) {
+    return w->state == WORKER_ALIVE && w->peer >= 0 && w->id != j->stopping_on;
+}
+
 static int fits(const struct worker *w, const struct job *j) {
-    // peer >= 0: its connection is still open (it may have just closed and
-    // not been declared DEAD yet).
-    return w->state == WORKER_ALIVE && w->peer >= 0 && w->free_cores >= j->cores &&
+    return usable(w, j) && w->free_cores >= j->cores &&
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
@@ -151,6 +156,7 @@ static void send_assign(struct job *j, struct worker *w) {
     a.gpu = (uint32_t)j->gpu;
     a.prio = (uint32_t)j->prio;
     a.flags = j->is_file ? JOBF_HAS_BINARY : 0;
+    if (j->preemptible) a.flags |= JOBF_PREEMPTIBLE;
     if (j->is_file) snprintf(a.sha1, sizeof a.sha1, "%s", j->sha1);
     snprintf(a.name, sizeof a.name, "%s", j->is_file ? base_name(j->path) : j->path);
     frame_send(&g_peers[w->peer].c, MSG_ASSIGN_JOB, &a, sizeof a);
@@ -252,6 +258,89 @@ static int quota_skip(struct job *j, struct job **order, int n) {
     return 0;
 }
 
+// Steps 2 and 3: the best worker that fits j, skipping skip_id. *second is the runner-up.
+static struct worker *choose(const struct job *j, const char *hash, int skip_id,
+                             struct worker **second) {
+    struct worker *best = NULL;
+    *second = NULL;
+    for (int i = 0; worker_at(i); i++) {
+        struct worker *w = worker_at(i);
+        if (w->id == skip_id || !fits(w, j)) continue;
+        if (!best || better(w, best, hash)) { *second = best; best = w; }
+        else if (!*second || better(w, *second, hash)) *second = w;
+    }
+    return best;
+}
+
+// Preemption (10)
+// Victims first: lowest priority (highest number), then the most recently submitted.
+static int victim_order(const void *a, const void *b) {
+    const struct job *x = *(struct job *const *)a, *y = *(struct job *const *)b;
+    if (x->prio != y->prio) return y->prio - x->prio;
+    return y->id - x->id;
+}
+
+// Fills v with w's preemptible jobs in victim order and returns how many of
+// them (from the front) must die for j to fit. 0 = none suitable / not enough.
+static int victims_needed(const struct worker *w, const struct job *j, struct job **v) {
+    if (!usable(w, j)) return 0;
+    int nv = 0;
+    for (int id = 1; id <= job_count(); id++) {
+        struct job *r = job_get(id);
+        if (r->state == JOB_RUNNING && r->worker_id == w->id && r->preemptible)
+            v[nv++] = r;
+    }
+    qsort(v, (size_t)nv, sizeof *v, victim_order);
+
+    int cores = w->free_cores, ram = w->free_ram, gpu = w->free_gpu;
+    for (int k = 0; k < nv; k++) {
+        cores += v[k]->cores; ram += v[k]->ram_mb; gpu += v[k]->gpu;
+        if (cores >= j->cores && ram >= j->ram_mb && gpu >= j->gpu) return k + 1;
+    }
+    return 0;
+}
+
+// Step 4 for a priority 1 job: on the worker that needs the fewest kills, kill
+// just enough preemptible jobs and start j there. 1 = j started.
+static int try_preempt(struct job *j) {
+    size_t cap = (size_t)job_count() + 1;
+    struct job **v = malloc(cap * sizeof *v), **best_v = malloc(cap * sizeof *v);
+    struct worker *best = NULL;
+    int need = 0;
+    if (!v || !best_v) { free(v); free(best_v); return 0; }
+
+    for (int i = 0; worker_at(i); i++) {
+        struct worker *w = worker_at(i);
+        int k = victims_needed(w, j, v);
+        if (k && (!best || k < need)) {
+            best = w;
+            need = k;
+            memcpy(best_v, v, (size_t)k * sizeof *v);
+        }
+    }
+    if (best) {
+        for (int k = 0; k < need; k++) {
+            struct job *victim = best_v[k];
+            struct msg_kill_job kill = { victim->id, KILL_PREEMPT };
+            frame_send(&g_peers[best->peer].c, MSG_KILL_JOB, &kill, sizeof kill);
+            log_line("SCHEDULER", "Preempting Job %d (prio %d, user %s) on Worker %d for priority 1 Job %d",
+                     victim->id, victim->prio, victim->user, best->id, j->id);
+            victim->held_for = j->id;      // not tried again until j has started
+            victim->stopping_on = best->id;
+            job_requeue(victim);
+            send_event_to_user(victim->user,
+                               "Job %d was preempted on Worker %d by priority 1 Job %d and moved back to QUEUED.",
+                               victim->id, best->id, j->id);
+        }
+        log_line("SCHEDULER", "Job %d -> Worker %d (preempted %d job%s)",
+                 j->id, best->id, need, need == 1 ? "" : "s");
+        start_job(j, best);
+    }
+    free(v);
+    free(best_v);
+    return best != NULL;
+}
+
 static void run_pass(void) {
     pass_now = now_ms();
 
@@ -269,22 +358,27 @@ static void run_pass(void) {
         struct job *j = order[k];
         if (j->state != JOB_QUEUED) continue;   // started or cancelled earlier this pass
 
+        // Preempted-job hold: wait until the priority 1 job that took its place has
+        // started. If that job was cancelled or failed instead, the hold just ends.
+        if (j->held_for) {
+            const struct job *h = job_get(j->held_for);
+            if (h && h->state == JOB_QUEUED) continue;
+            j->held_for = 0;
+        }
+
         // User quota: before looking for workers.
         if (quota_skip(j, order, n)) continue;
 
         const char *hash = job_hash(j);
 
-        // Step 2 -   workers that qualify. Step 3 - pick the best, remember the runner-up.
-        struct worker *best = NULL, *second = NULL;
-        for (int i = 0; worker_at(i); i++) {
-            struct worker *w = worker_at(i);
-            if (!fits(w, j)) continue;
-            if (!best || better(w, best, hash)) { second = best; best = w; }
-            else if (!second || better(w, second, hash)) second = w;
-        }
+        // Step 2 - workers that qualify. Step 3 - pick the best, remember the runner-up.
+        struct worker *second;
+        struct worker *best = choose(j, hash, 0, &second);
 
-        // Step 4 is if nobody fits. FIFO stops here; PRIORITY tries the next job.
+        // Step 4 is if nobody fits. A priority 1 job tries preemption first;
+        // then FIFO stops here and PRIORITY tries the next job.
         if (!best) {
+            if (j->prio == 1 && try_preempt(j)) continue;
             if (g_algo == ALGO_FIFO) break;
             continue;
         }

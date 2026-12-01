@@ -41,6 +41,11 @@ struct job {
 
     int    quota_logged;
 
+    // Preemption (10)
+    int    preemptible;             // may be killed to make room for a priority 1 job
+    int    held_for;                // preempted for this job: wait until it has started
+    int    stopping_on;             // worker still killing the old copy, don't go back there yet
+
     int    cron_id;                 // the cron template that spawned it, 0 = none (12)
 };
 
@@ -102,6 +107,7 @@ void job_rescue(struct job *j);               // its worker died: RUNNING -> LOS
 void job_cancel(int peer, int id);            // handles a CANCEL line
 void job_status(int peer, int id);            // handles a STATUS line
 struct job *job_spawn(const struct job *tmpl);   // new QUEUED/WAITING job copied from tmpl
+void job_requeue(struct job *j);              // RUNNING -> QUEUED, no attempt used (10, 14)
 
 //    cron.c: recurring jobs (section 12)
 void cron_add(int peer, const struct job *tmpl, int every_s);

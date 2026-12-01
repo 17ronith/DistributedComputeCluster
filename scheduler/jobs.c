@@ -71,9 +71,10 @@ void job_submit(int peer, const char *args) {
     while (*path == ' ') path++;
     if (!*path) { line_sendf(&p->c, "%s Usage: submit <binary> <flags>", TXT_ERR); return; }
 
-    int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0, group = 0, every = 0;
+    int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0, group = 0, every = 0, preemptible = 0;
     const char *deps_list = NULL;
     for (char *flag = strtok_r(flags, " ", &save); flag; flag = strtok_r(NULL, " ", &save)) {
+        if (strcmp(flag, "-preemptible") == 0) { preemptible = 1; continue; }   // takes no value
         char *val = strtok_r(NULL, " ", &save);
         int ok;
         if (strcmp(flag, "-depends-on") == 0) {
@@ -122,6 +123,7 @@ void job_submit(int peer, const char *args) {
     tmpl.is_file = is_file;
     tmpl.cores = cores; tmpl.ram_mb = ram; tmpl.time_s = tm; tmpl.prio = prio; tmpl.gpu = gpu;
     tmpl.group = group;
+    tmpl.preemptible = preemptible;
 
     // -every registers a template instead of a job; copies check the queue cap.
     if (every) { cron_add(peer, &tmpl, every); return; }
@@ -167,11 +169,22 @@ struct job *job_spawn(const struct job *tmpl) {
     j->queued_ms = now_ms();
     j->exit_code = -1;
 
-    log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU) -> %s",
+    log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU%s) -> %s",
              j->id, j->user, j->path, j->cores, j->ram_mb, j->time_s, j->prio, j->gpu,
-             job_state_name(j->state));
+             j->preemptible ? ", preemptible" : "", job_state_name(j->state));
     sched_request();
     return j;
+}
+
+// Back to QUEUED without using up an attempt: preemption (10) and migration (14)
+// aren't faults. Aging restarts from now.
+void job_requeue(struct job *j) {
+    worker_release(j->worker_id, j);
+    j->worker_id = 0;
+    if (j->attempts > 0) j->attempts--;
+    j->rss_kb = j->faults = j->cpu_ms = 0;
+    job_set_state(j, JOB_QUEUED);
+    sched_request();
 }
 
 // Every final state goes through here: end log follows, then wake or
@@ -192,7 +205,12 @@ void job_add_output(struct job *j, const char *data, size_t n) {
 
 void job_finished(int worker_id, const struct msg_job_done *d) {
     struct job *j = job_get(d->job_id);
-    if (!j || j->worker_id != worker_id || j->state != JOB_RUNNING) return;
+    if (!j) return;
+    if (j->stopping_on == worker_id) {   // a preempted copy is gone: that worker is fine again
+        j->stopping_on = 0;
+        sched_request();
+    }
+    if (j->worker_id != worker_id || j->state != JOB_RUNNING) return;
 
     worker_release(worker_id, j);
     j->exit_code = d->exit_code;
@@ -291,6 +309,7 @@ void job_status(int peer, int id) {
     if (j->attempts > 1) line_sendf(c, "%s - Attempts: %d", TXT_LINE, j->attempts);
     if (j->reason[0]) line_sendf(c, "%s - Reason: %s", TXT_LINE, j->reason);
     if (j->group) line_sendf(c, "%s - Group: %d", TXT_LINE, j->group);
+    if (j->preemptible) line_sendf(c, "%s - Preemptible: yes", TXT_LINE);
     if (j->cron_id) line_sendf(c, "%s - Spawned by: Cron %d", TXT_LINE, j->cron_id);
 
     // For WAITING jobs: which dependencies are still unfinished
