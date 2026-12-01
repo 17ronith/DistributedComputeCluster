@@ -126,8 +126,20 @@ int exec_start(const struct job_spec *s) {
     snprintf(j->dir, sizeof j->dir, OSN_JOB_DIR_FMT, s->id);
     char ckpt[128];
     exec_checkpoint_dir(s->id, ckpt, sizeof ckpt);
-    mkdir(j->dir, 0755);   // may already exist if a checkpoint was restored
+    mkdir(j->dir, 0755);
     mkdir(ckpt, 0755);
+    if (s->ckpt_data) {   // resume from a checkpoint saved elsewhere (14)
+        char state[192];
+        snprintf(state, sizeof state, "%s/%s", ckpt, OSN_CHECKPOINT_FILE);
+        int fd = open(state, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || write(fd, s->ckpt_data, s->ckpt_len) != (ssize_t)s->ckpt_len) {
+            if (fd >= 0) close(fd);
+            g_done(s->id, 0, -1, 0, 0, "Worker could not restore checkpoint");
+            rm_tree(j->dir);
+            return -1;
+        }
+        close(fd);
+    }
 
     // If the job is a file, copy it into the job folder and run it from there.
     char run_as[OSN_MAX_NAME + 2];

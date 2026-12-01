@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE   // getloadavg()
 #include "exec.h"
 #include "cache.h"
+#include "ckpt_poll.h"
 #include "transfer.h"
 #include "log.h"
 #include "net.h"
@@ -110,6 +111,11 @@ static void on_done(int id, int ok, int exit_code, int sig, unsigned long peak_k
 
     cache_release(id);   // its program may be evicted again from now on
 
+    // Its last checkpoint (e.g. written on a migrate's SIGTERM) goes out before
+    // JOB_DONE, so the scheduler has it before the job starts anywhere else.
+    ckpt_poll(id);
+    ckpt_forget(id);
+
     if (!connected) return;
     struct msg_job_done d;
     memset(&d, 0, sizeof d);
@@ -121,6 +127,13 @@ static void on_done(int id, int ok, int exit_code, int sig, unsigned long peak_k
     snprintf(d.reason, sizeof d.reason, "%s", reason ? reason : "");
     frame_send(&sched, MSG_JOB_DONE, &d, sizeof d);
 }
+// A job wrote a new checkpoint (14): pass it to the scheduler.
+static void send_checkpoint(int id, const char *data, size_t len) {
+    if (!connected) return;
+    struct msg_checkpoint m = { id, 0, (uint32_t)len };   // the scheduler numbers them
+    frame_send2(&sched, MSG_CHECKPOINT_UP, &m, sizeof m, data, (uint32_t)len);
+}
+
 // this is just so the worker still builds and runs Milestone 1 without it. "weak" means hers
 __attribute__((weak)) void drain_init(void (*cb)(void)) { (void)cb; }
 __attribute__((weak)) void drain_stdin_line(const char *line) { (void)line; }
@@ -191,7 +204,17 @@ static void assign_job(const struct msg_assign_job *a) {
         s.binary_path = path;
         cache_use(a->job_id, sha1);   // protects it from eviction, counts as "used"
     }
+    // The scheduler sent the job's checkpoint first (14): restore it into the job dir.
+    if (a->flags & JOBF_HAS_CHECKPOINT) {
+        s.ckpt_data = ckpt_restore_get(a->job_id, &s.ckpt_len);
+        if (s.ckpt_data)
+            log_line(TAG, "Job %d: resuming from a saved checkpoint (%zu bytes)", a->job_id, s.ckpt_len);
+        else
+            log_line(TAG, "Job %d: checkpoint expected but none arrived, starting from scratch", a->job_id);
+    }
     exec_start(&s);       // reports failures through on_done itself
+    ckpt_restore_drop(a->job_id);
+    ckpt_baseline(a->job_id);   // the restored file isn't a new checkpoint
 }
 
 static void handle_frame(uint32_t type, struct buf *pl) {
@@ -234,6 +257,15 @@ static void handle_frame(uint32_t type, struct buf *pl) {
     case MSG_ASSIGN_JOB:
         if (pl->len == sizeof(struct msg_assign_job))
             assign_job((const struct msg_assign_job *)pl->data);
+        break;
+    case MSG_CHECKPOINT_DATA:
+        if (pl->len >= sizeof(struct msg_checkpoint)) {
+            const struct msg_checkpoint *m = (const void *)pl->data;
+            if (pl->len == sizeof *m + (size_t)m->size) {
+                ckpt_restore_save(m->job_id, pl->data + sizeof *m, m->size);
+                log_line(TAG, "Job %d: received checkpoint #%u (%u bytes)", m->job_id, m->seq, m->size);
+            }
+        }
         break;
     case MSG_KILL_JOB:
         if (pl->len == sizeof(struct msg_kill_job)) {
@@ -352,6 +384,7 @@ static void run_session(void) {
         if (t - last_tick >= OSN_OUTPUT_POLL_MS) {
             last_tick = t;
             exec_tick();
+            ckpt_poll_all();
             exec_on_sigchld();   // in case a wake-up was missed
             drain_check();
         }
@@ -394,6 +427,7 @@ int main(int argc, char **argv) {
     sigaction(SIGCHLD, &sa, NULL);
 
     exec_init(on_output, on_done);
+    ckpt_init(send_checkpoint);
     drain_init(on_drain);
 
     for (;;) {

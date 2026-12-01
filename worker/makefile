@@ -22,7 +22,7 @@ $(BIN)/worker: $(OBJS) $(LIBCOMMON)
 	@mkdir -p $(BIN)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
 
-%.o: %.c exec.h transfer.h cache.h $(wildcard $(ROOT)/common/*.h)
+%.o: %.c exec.h transfer.h cache.h ckpt_poll.h $(wildcard $(ROOT)/common/*.h)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
