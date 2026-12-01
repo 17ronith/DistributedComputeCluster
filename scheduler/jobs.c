@@ -71,7 +71,7 @@ void job_submit(int peer, const char *args) {
     while (*path == ' ') path++;
     if (!*path) { line_sendf(&p->c, "%s Usage: submit <binary> <flags>", TXT_ERR); return; }
 
-    int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0, group = 0;
+    int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0, group = 0, every = 0;
     const char *deps_list = NULL;
     for (char *flag = strtok_r(flags, " ", &save); flag; flag = strtok_r(NULL, " ", &save)) {
         char *val = strtok_r(NULL, " ", &save);
@@ -87,6 +87,7 @@ void job_submit(int peer, const char *args) {
         else if (strcmp(flag, "-prio") == 0) ok = to_int(val, &prio);
         else if (strcmp(flag, "-gpu") == 0) ok = to_int(val, &gpu);
         else if (strcmp(flag, "-group") == 0) ok = to_int(val, &group) && group >= 1;
+        else if (strcmp(flag, "-every") == 0) ok = to_int(val, &every) && every >= 1;
         else {
             line_sendf(&p->c, "%s Unknown or unsupported flag %s", TXT_ERR, flag);
             return;
@@ -108,6 +109,22 @@ void job_submit(int peer, const char *args) {
         return;
     }
     if (strlen(path) >= OSN_MAX_NAME) { line_sendf(&p->c, "%s Path too long", TXT_ERR); return; }
+    if (every && deps_list) {
+        line_sendf(&p->c, "%s -every can't be combined with -depends-on", TXT_ERR);
+        return;
+    }
+
+    // Everything the job (or every job a cron template spawns) is made from.
+    struct job tmpl;
+    memset(&tmpl, 0, sizeof tmpl);
+    snprintf(tmpl.user, sizeof tmpl.user, "%s", p->user);
+    snprintf(tmpl.path, sizeof tmpl.path, "%s", path);
+    tmpl.is_file = is_file;
+    tmpl.cores = cores; tmpl.ram_mb = ram; tmpl.time_s = tm; tmpl.prio = prio; tmpl.gpu = gpu;
+    tmpl.group = group;
+
+    // -every registers a template instead of a job; copies check the queue cap.
+    if (every) { cron_add(peer, &tmpl, every); return; }
 
     if (jobs_queued() >= OSN_QUEUE_CAPACITY) {
         log_line("SCHEDULER", "Submit by %s rejected: queue full (%d jobs)", p->user, OSN_QUEUE_CAPACITY);
@@ -123,20 +140,9 @@ void job_submit(int peer, const char *args) {
         if (ndeps < 0) { line_sendf(&p->c, "%s %s", TXT_ERR, err); return; }
     }
 
-    struct job *j = job_new();
-    snprintf(j->user, sizeof j->user, "%s", p->user);
-    snprintf(j->path, sizeof j->path, "%s", path);
-    j->is_file = is_file;
-    j->cores = cores; j->ram_mb = ram; j->time_s = tm; j->prio = prio; j->gpu = gpu;
-    j->group = group;
-    j->deps = deps;
-    j->ndeps = ndeps;
-    j->state = ndeps ? JOB_WAITING : JOB_QUEUED;
-    j->queued_ms = now_ms();
-    j->exit_code = -1;
-
-    log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU) -> %s",
-             j->id, j->user, j->path, cores, ram, tm, prio, gpu, job_state_name(j->state));
+    tmpl.deps = deps;
+    tmpl.ndeps = ndeps;
+    struct job *j = job_spawn(&tmpl);
 
     if (ndeps) {
         // "OK SUBMITTED 7 WAITING 1,2,5"
@@ -149,7 +155,23 @@ void job_submit(int peer, const char *args) {
     } else {
         line_sendf(&p->c, "%s %s %d %s", TXT_OK, TXT_SUBMITTED, j->id, job_state_name(j->state));
     }
+}
+
+// A new job with tmpl's command, resources and user. Used by submit and cron.
+struct job *job_spawn(const struct job *tmpl) {
+    struct job *j = job_new();
+    int id = j->id;
+    *j = *tmpl;   // tmpl's buffers are empty, so nothing is shared
+    j->id = id;
+    j->state = j->ndeps ? JOB_WAITING : JOB_QUEUED;
+    j->queued_ms = now_ms();
+    j->exit_code = -1;
+
+    log_line("SCHEDULER", "Job %d SUBMITTED by %s (%s, %d cores, %dMB, %ds, prio %d, %d GPU) -> %s",
+             j->id, j->user, j->path, j->cores, j->ram_mb, j->time_s, j->prio, j->gpu,
+             job_state_name(j->state));
     sched_request();
+    return j;
 }
 
 // Every final state goes through here: end log follows, then wake or
@@ -269,6 +291,7 @@ void job_status(int peer, int id) {
     if (j->attempts > 1) line_sendf(c, "%s - Attempts: %d", TXT_LINE, j->attempts);
     if (j->reason[0]) line_sendf(c, "%s - Reason: %s", TXT_LINE, j->reason);
     if (j->group) line_sendf(c, "%s - Group: %d", TXT_LINE, j->group);
+    if (j->cron_id) line_sendf(c, "%s - Spawned by: Cron %d", TXT_LINE, j->cron_id);
 
     // For WAITING jobs: which dependencies are still unfinished
     if (j->state == JOB_WAITING) {

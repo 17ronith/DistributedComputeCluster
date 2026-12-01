@@ -91,9 +91,10 @@ static void handle_client_line(int i, char *line) {
     else if (strcmp(line, TXT_LOGS) == 0) logs_request(i, atoi(rest), strstr(rest, "-f") != NULL);
     else if (strcmp(line, TXT_UNFOLLOW) == 0) logs_unfollow(i, atoi(rest));
     else if (strcmp(line, TXT_CANCEL) == 0) job_cancel(i, atoi(rest));
-    else if (strcmp(line, TXT_MIGRATE) == 0 ||
-             strcmp(line, TXT_CRONS) == 0 || strcmp(line, TXT_CANCEL_CRON) == 0)
+    else if (strcmp(line, TXT_MIGRATE) == 0)
         line_sendf(&p->c, "%s %s is not supported yet", TXT_ERR, line);
+    else if (strcmp(line, TXT_CRONS) == 0) cron_list(i);
+    else if (strcmp(line, TXT_CANCEL_CRON) == 0) cron_cancel(i, atoi(rest));
     else
         line_sendf(&p->c, "%s Unknown command '%s'", TXT_ERR, line);
 }

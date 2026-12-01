@@ -77,7 +77,8 @@ int main(int argc, char **argv) {
                 conn_flush(&g_peers[i].c) < 0)
                 peer_close(i);
         }
-        workers_check();   
+        workers_check();
+        cron_tick();
         sched_maybe_run();
  
         // Send anything the handlers or the pass queued up.

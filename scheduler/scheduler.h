@@ -39,7 +39,9 @@ struct job {
     long long hash_mtime, hash_size;
     int       resends;              // full resends after a cache miss, this attempt
 
-    int    quota_logged; 
+    int    quota_logged;
+
+    int    cron_id;                 // the cron template that spawned it, 0 = none (12)
 };
 
 struct worker {
@@ -99,6 +101,13 @@ void job_ended(struct job *j);                // call whenever a job reaches a f
 void job_rescue(struct job *j);               // its worker died: RUNNING -> LOST -> QUEUED
 void job_cancel(int peer, int id);            // handles a CANCEL line
 void job_status(int peer, int id);            // handles a STATUS line
+struct job *job_spawn(const struct job *tmpl);   // new QUEUED/WAITING job copied from tmpl
+
+//    cron.c: recurring jobs (section 12)
+void cron_add(int peer, const struct job *tmpl, int every_s);
+void cron_tick(void);                         // main loop: inject copies that are due
+void cron_list(int peer);                     // handles a CRONS line
+void cron_cancel(int peer, int id);           // handles a CANCEL_CRON line
 
 //    logs.c: "logs" and "logs -f" (section 6)   
 void logs_request(int peer, int id, int follow);
