@@ -40,7 +40,7 @@ static int fits(const struct worker *w, const struct job *j) {
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
-// The job's program hash, or NULL for a PATH command or an unreadable file Hashing a big file every pass would be slow, so we only redo it when the file's size or modification time changes.
+ // The job's program hash, or NULL for a PATH command or an unreadable file Hashing a big file every pass would be slow, so we only redo it when the file's size or modification time changes
 static const char *job_hash(struct job *j) {
     if (!j->is_file) return NULL;
     struct stat st;
@@ -209,10 +209,53 @@ void sched_cache_miss(int worker_id, const struct msg_cache_ref *m) {
     send_assign(j, w);
 }
 
+// Fair-share quotas
+// Total cores of every worker that isn't DEAD.
+static int cluster_cores(void) {
+    int total = 0;
+    for (int i = 0; worker_at(i); i++)
+        if (worker_at(i)->state != WORKER_DEAD) total += worker_at(i)->cores;
+    return total;
+}
+
+// Cores held right now by this user's RUNNING jobs.
+static int user_cores(const char *user) {
+    int used = 0;
+    for (int id = 1; id <= job_count(); id++) {
+        struct job *j = job_get(id);
+        if (j->state == JOB_RUNNING && strcmp(j->user, user) == 0) used += j->cores;
+    }
+    return used;
+}
+
+// More than half the cluster's cores. Exactly 50% is fine.
+static int over_quota(const char *user, int total) {
+    return total > 0 && user_cores(user) * 2 > total;
+}
+
+// Should we skip j because its user is over quota? Only if some other user who isn't over quota, has a QUEUED job waiting. Logs each pair once.
+static int quota_skip(struct job *j, struct job **order, int n) {
+    int total = cluster_cores();
+    if (!over_quota(j->user, total)) return 0;
+
+    for (int k = 0; k < n; k++) {
+        struct job *o = order[k];
+        if (o->state != JOB_QUEUED || strcmp(o->user, j->user) == 0) continue;
+        if (over_quota(o->user, total)) continue;
+        if (j->quota_logged != o->id) {   // not on every scheduling tick
+            log_line("SCHEDULER", "Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)",
+                     j->id, j->user, o->id, o->user);
+            j->quota_logged = o->id;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void run_pass(void) {
     pass_now = now_ms();
 
-    // Step 1: the QUEUED jobs, in order
+    // Step 1: the QUEUED jobs, in order.
     int n = 0, total = job_count();
     struct job **order = malloc((size_t)(total ? total : 1) * sizeof *order);
     if (!order) return;
@@ -224,9 +267,14 @@ static void run_pass(void) {
 
     for (int k = 0; k < n; k++) {
         struct job *j = order[k];
+        if (j->state != JOB_QUEUED) continue;   // started or cancelled earlier this pass
+
+        // User quota: before looking for workers.
+        if (quota_skip(j, order, n)) continue;
+
         const char *hash = job_hash(j);
 
-        // Step 2: workers that qualify. Step 3: pick the best, remember the runner-up
+        // Step 2 -   workers that qualify. Step 3 - pick the best, remember the runner-up.
         struct worker *best = NULL, *second = NULL;
         for (int i = 0; worker_at(i); i++) {
             struct worker *w = worker_at(i);
@@ -235,7 +283,7 @@ static void run_pass(void) {
             else if (!second || better(w, second, hash)) second = w;
         }
 
-        // Step 4: nobody fits. FIFO stops here; PRIORITY tries the next job
+        // Step 4 is if nobody fits. FIFO stops here; PRIORITY tries the next job.
         if (!best) {
             if (g_algo == ALGO_FIFO) break;
             continue;

@@ -34,10 +34,12 @@ struct job {
     int   *deps;                    // job IDs it waits for, fixed at submit
     int    ndeps;
 
-    // The program's hash, remembered until the file changes (13)
+    // The program's hash, remembered until the file changes (13) 
     char      sha1[OSN_SHA1_HEX];   // "" = not worked out yet, or unreadable
     long long hash_mtime, hash_size;
     int       resends;              // full resends after a cache miss, this attempt
+
+    int    quota_logged; 
 };
 
 struct worker {
