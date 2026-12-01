@@ -2,13 +2,12 @@
 # Works with both: make -C tests AND make -f tests/Makefile from project root
 
 # Detect invocation method:
-# - make -C tests: runs inside tests/ directory, CURDIR ends with /tests
-# - make -f tests/Makefile from project root: runs in project root, CURDIR does NOT end with /tests
+# - make -C tests: runs inside tests/, so ../config.mk exists
+# - make -f tests/Makefile from project root: runs in project root, so it doesn't
 
-# If we're in the tests/ directory (make -C tests), ROOT should be ..
-# If we're in the project root (make -f tests/Makefile), ROOT should be .
-
-ifeq ($(notdir $(CURDIR)),tests)
+# If ../config.mk exists we were run as "make -C tests". Checking for the
+# file works even when the folder path has spaces in it; notdir doesn't.
+ifneq ($(wildcard ../config.mk),)
     # make -C tests: we're inside tests/
     ROOT := ..
 else
@@ -34,7 +33,7 @@ $(BIN)/tests:
 # Build rules for each test program
 # When make -C tests: source files are in current dir (tests/)
 # When make -f tests/Makefile from project root: source files are in tests/
-ifeq ($(notdir $(CURDIR)),tests)
+ifeq ($(ROOT),..)
     SRC_PREFIX :=
 else
     SRC_PREFIX := tests/
