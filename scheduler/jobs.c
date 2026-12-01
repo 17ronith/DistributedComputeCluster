@@ -62,12 +62,18 @@ void job_submit(int peer, const char *args) {
     char copy[OSN_MAX_LINE];
     snprintf(copy, sizeof copy, "%s", args);
 
-    char *save, *path = strtok_r(copy, " ", &save);
-    if (!path) { line_sendf(&p->c, "%s Usage: submit <binary> <flags>", TXT_ERR); return; }
+    // The path runs up to the first flag, so it may contain spaces: the client
+    // sends an absolute path, and folders like "Course Project" are common.
+    char *flags = strstr(copy, " -"), none[1] = "";
+    if (flags) *flags++ = '\0';
+    else flags = none;
+    char *path = copy, *save;
+    while (*path == ' ') path++;
+    if (!*path) { line_sendf(&p->c, "%s Usage: submit <binary> <flags>", TXT_ERR); return; }
 
     int cores = -1, ram = -1, tm = -1, prio = -1, gpu = 0, group = 0;
     const char *deps_list = NULL;
-    for (char *flag; (flag = strtok_r(NULL, " ", &save)); ) {
+    for (char *flag = strtok_r(flags, " ", &save); flag; flag = strtok_r(NULL, " ", &save)) {
         char *val = strtok_r(NULL, " ", &save);
         int ok;
         if (strcmp(flag, "-depends-on") == 0) {
