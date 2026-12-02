@@ -901,6 +901,9 @@ def main():
     # nothing ever writes a cache/ folder into the repo.
     os.environ["OSN_CACHE_DIR"] = os.path.join(WORK, "cache_default")
     build_programs()
+    # Workers are SIGKILLed when a test cluster stops, so jobs still running then
+    # leave /tmp/osn_job_<id> behind. Remove only the ones this run created.
+    jobdirs_before = set(os.listdir("/tmp"))
     try:
         {"m1": lambda: (m1(), m1_paths()), "m2": m2, "m3": lambda: (m3(), m3_quota(), m3_preempt(), m3_cron()),
          "m4": m4}[which]()
@@ -908,6 +911,9 @@ def main():
         for p in procs:
             p.kill()
         subprocess.run(["pkill", "-f", WORK], capture_output=True)   # leftover test jobs
+        for name in set(os.listdir("/tmp")) - jobdirs_before:
+            if re.match(r"osn_job_\d+$", name):
+                shutil.rmtree(os.path.join("/tmp", name), ignore_errors=True)
     counts = {t: sum(1 for r, _ in results if r == t) for t in ("PASS", "FAIL", "SKIP")}
     print("\n%d passed, %d failed, %d skipped. Logs: %s" % (counts["PASS"], counts["FAIL"], counts["SKIP"], WORK))
     sys.exit(1 if counts["FAIL"] else 0)
